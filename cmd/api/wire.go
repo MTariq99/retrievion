@@ -24,6 +24,7 @@ import (
 	"github.com/mtariq99/retrievion/internal/config"
 	httpHandler "github.com/mtariq99/retrievion/internal/http"
 	"github.com/mtariq99/retrievion/internal/middleware"
+	"github.com/mtariq99/retrievion/internal/sources"
 	"github.com/mtariq99/retrievion/internal/storage"
 	"github.com/mtariq99/retrievion/internal/tokenizer"
 	"github.com/mtariq99/retrievion/pkg/objectstorage"
@@ -139,6 +140,12 @@ func InitializeAPI(
 		// Middleware and HTTP handler
 		middleware.NewPhantomTokenMiddleware,
 		httpHandler.NewHandler,
+
+		// sources (web pages / databases)
+		sources.NewRepository,
+		wire.Bind(new(sources.MembershipReader), new(*auth.Repository)),
+		sources.NewService,
+		sources.NewSourcesHandler,
 	)
 
 	return nil, nil, nil

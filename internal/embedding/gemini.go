@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/errs"
@@ -18,6 +20,18 @@ type GeminiProvider struct {
 	model      string
 	dimension  int
 	httpClient *http.Client
+}
+
+type geminiErrorResponse struct {
+	Error struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+		Status  string `json:"status"`
+		Details []struct {
+			Type       string `json:"@type"`
+			RetryDelay string `json:"retryDelay"`
+		} `json:"details"`
+	} `json:"error"`
 }
 
 func NewGeminiProvider(cfg *models.Config) (*GeminiProvider, error) {
@@ -71,12 +85,12 @@ func (g *GeminiProvider) Embed(ctx context.Context, texts []string) ([][]float32
 		return nil, fmt.Errorf("embedding: marshal request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s/models/%s:batchEmbedContents?key=%s", consts.GeminiBaseURL, g.model, g.apiKey)
-
+	url := fmt.Sprintf("%s/models/%s:batchEmbedContents", consts.GeminiBaseURL, g.model)
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("embedding: build request: %w", err)
 	}
+	httpReq.Header.Set("x-goog-api-key", g.apiKey)
 	httpReq.Header.Set("Content-Type", "application/json")
 
 	resp, err := g.httpClient.Do(httpReq)
@@ -89,9 +103,8 @@ func (g *GeminiProvider) Embed(ctx context.Context, texts []string) ([][]float32
 	if err != nil {
 		return nil, fmt.Errorf("embedding: read response: %w", err)
 	}
-
 	if resp.StatusCode != http.StatusOK {
-		return nil, &ProviderError{StatusCode: resp.StatusCode, Body: string(respBytes)}
+		return nil, parseGeminiError(resp.StatusCode, respBytes)
 	}
 
 	var parsed geminiBatchResponse
@@ -138,4 +151,41 @@ type geminiBatchResponse struct {
 
 type geminiEmbedding struct {
 	Values []float32 `json:"values"`
+}
+
+func parseGeminiError(statusCode int, body []byte) *ProviderError {
+	var response geminiErrorResponse
+
+	if err := json.Unmarshal(body, &response); err != nil {
+		return &ProviderError{
+			StatusCode: statusCode,
+			Message:    "unable to parse provider error response",
+		}
+	}
+
+	message := strings.TrimSpace(response.Error.Message)
+
+	// Avoid excessively large error messages in logs.
+	if len(message) > 1000 {
+		message = message[:1000]
+	}
+
+	providerErr := &ProviderError{
+		StatusCode: statusCode,
+		Code:       response.Error.Status,
+		Message:    message,
+	}
+
+	for _, detail := range response.Error.Details {
+		if detail.Type != "type.googleapis.com/google.rpc.RetryInfo" {
+			continue
+		}
+
+		delay, err := time.ParseDuration(detail.RetryDelay)
+		if err == nil && delay > 0 {
+			providerErr.RetryAfter = delay
+		}
+	}
+
+	return providerErr
 }

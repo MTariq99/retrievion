@@ -8,7 +8,25 @@ import (
 	"net"
 
 	"github.com/jackc/pgconn"
+	"github.com/lib/pq"
 )
+
+// sqlState returns the PostgreSQL SQLSTATE code from either driver's error type.
+// The app uses lib/pq through database/sql, while pgx/pgconn is used for the
+// evaluation pool, so both must be recognised.
+func sqlState(err error) (string, bool) {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.Code, true
+	}
+
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		return string(pqErr.Code), true
+	}
+
+	return "", false
+}
 
 func RepositoryError(err error) error {
 	if err == nil {
@@ -26,10 +44,8 @@ func RepositoryError(err error) error {
 		return ErrNotFound
 	}
 
-	var pgErr *pgconn.PgError
-
-	if errors.As(err, &pgErr) {
-		switch pgErr.Code {
+	if code, ok := sqlState(err); ok {
+		switch code {
 
 		// unique_violation
 		case "23505":
@@ -68,7 +84,7 @@ func RepositoryError(err error) error {
 			return ErrDatabaseTimeout
 
 		default:
-			return fmt.Errorf("postgres error [%s]: %w", pgErr.Code, err)
+			return fmt.Errorf("postgres error [%s]: %w", code, err)
 		}
 	}
 

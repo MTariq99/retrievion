@@ -12,6 +12,8 @@ var (
 	ErrMissingID         = errors.New("id is required")
 	ErrMissingUserID     = errors.New("user id is required")
 	ErrMissingDocumentID = errors.New("document id is required")
+	ErrMissingSourceID   = errors.New("source id is required")
+	ErrMissingSyncRunID  = errors.New("sync run id is required")
 
 	// User
 	ErrMissingName  = errors.New("name is required")

@@ -10,16 +10,18 @@ import (
 	"github.com/mtariq99/retrievion/internal/chat"
 	"github.com/mtariq99/retrievion/internal/document"
 	"github.com/mtariq99/retrievion/internal/middleware"
+	"github.com/mtariq99/retrievion/internal/sources"
 	"github.com/mtariq99/retrievion/internal/tenants"
 )
 
 type Handler struct {
-	logger        *zap.Logger
-	phantom       *middleware.PhantomTokenMiddleware
-	Auth          *auth.Handler
-	document      *document.Handler
-	chat          *chat.Handler
-	TenantHandler *tenants.TenantHandler
+	logger         *zap.Logger
+	phantom        *middleware.PhantomTokenMiddleware
+	Auth           *auth.Handler
+	document       *document.Handler
+	chat           *chat.Handler
+	TenantHandler  *tenants.TenantHandler
+	sourcesHandler *sources.Handler
 }
 
 func NewHandler(
@@ -29,14 +31,16 @@ func NewHandler(
 	document *document.Handler,
 	chat *chat.Handler,
 	th *tenants.TenantHandler,
+	sourcesHandler *sources.Handler,
 ) *Handler {
 	return &Handler{
-		logger:        logger,
-		phantom:       phantom,
-		Auth:          AuthHandler,
-		document:      document,
-		chat:          chat,
-		TenantHandler: th,
+		logger:         logger,
+		phantom:        phantom,
+		Auth:           AuthHandler,
+		document:       document,
+		chat:           chat,
+		TenantHandler:  th,
+		sourcesHandler: sourcesHandler,
 	}
 }
 
@@ -78,6 +82,15 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	{
 		tenantsInvitations.POST("", h.TenantHandler.InviteUsers)
 		tenantsInvitations.POST("/resend", h.TenantHandler.ResendInvitations)
+	}
+	sources := api.Group("/sources")
+	{
+		sources.POST("/web", h.sourcesHandler.CreateWeb)
+		sources.GET("", h.sourcesHandler.List)
+		sources.GET("/:id", h.sourcesHandler.Get)
+		sources.DELETE("/:id", h.sourcesHandler.Remove)
+		sources.POST("/:id/sync", h.sourcesHandler.Sync)
+		sources.GET("/:id/runs", h.sourcesHandler.Runs)
 	}
 	r.POST("/api/v1/tenants/invitations/accept", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken(), h.TenantHandler.AcceptInvitation)
 }

@@ -282,3 +282,15 @@ const (
 // ============================================================
 
 const ShutdownTimeout = 30 * time.Second
+
+// ============================================================
+// CONNECTORS / WEB / FETCH
+// ============================================================
+const (
+	DefaultMaxBytes  = 5 << 20 // 5 MiB per page
+	DefaultUserAgent = "RetrievionBot/1.0 (+https://retrievion.example/bot)"
+	SnapshotMIME     = "application/vnd.retrievion.webpage+json"
+	MaxURLsPerSource = 50
+	MaxNameLen       = 100
+	MinSyncInterval  = 300
+)

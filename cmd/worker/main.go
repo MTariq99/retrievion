@@ -65,6 +65,10 @@ func main() {
 		workers.OutboxRelay.Run(gctx)
 		return nil
 	})
+	g.Go(func() error {
+		logger.Info("sources sync worker starting")
+		return workers.Sources.Run(gctx)
+	})
 	errCh := make(chan error, 1)
 	go func() { errCh <- g.Wait() }()
 

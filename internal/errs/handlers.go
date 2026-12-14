@@ -3,6 +3,7 @@ package errs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 
@@ -57,6 +58,11 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrInvalidQuery),
 		errors.Is(err, ErrEmptyInput),
 
+		// sources
+		errors.Is(err, ErrInvalidURL),
+		errors.Is(err, ErrBlockedAddress),
+		errors.Is(err, ErrSourceValidation),
+
 		// Chat / invitations
 		errors.Is(err, ErrMissingConversationID),
 		errors.Is(err, ErrMissingMessage),
@@ -74,8 +80,8 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrInvalidToken),
 		errors.Is(err, ErrInvalidSelectionToken),
 		errors.Is(err, ErrEmailNotVerified),
-		errors.Is(err, ErrCurrentPasswordIncorrect):
-		errors.Is(err, ErrRefreshReuseDetected)
+		errors.Is(err, ErrCurrentPasswordIncorrect),
+		errors.Is(err, ErrRefreshReuseDetected):
 
 		return http.StatusUnauthorized
 
@@ -86,6 +92,7 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrAccountDisabled),
 		errors.Is(err, ErrAccountLocked),
 		errors.Is(err, ErrNoTenantMembership),
+		errors.Is(err, ErrSourceForbidden),
 		errors.Is(err, ErrTenantAccessDenied):
 
 		return http.StatusForbidden
@@ -93,7 +100,8 @@ func HTTPStatus(err error) int {
 	// ---------------------------------------------------------------------
 	// 404 Not Found
 	// ---------------------------------------------------------------------
-	case errors.Is(err, ErrNotFound):
+	case errors.Is(err, ErrNotFound),
+		errors.Is(err, ErrSourceNotFound):
 
 		return http.StatusNotFound
 
@@ -111,15 +119,23 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrConflict),
 		errors.Is(err, ErrInvitationAlreadyPending),
 		errors.Is(err, ErrDocumentProcessing),
+		errors.Is(err, ErrSourceDuplicate),
 		errors.Is(err, ErrDocumentAlreadyProcessed):
 
 		return http.StatusConflict
+	// ---------------------------------------------------------------------
+	// 413 Payload Too Large
+	// ---------------------------------------------------------------------
+	case errors.Is(err, ErrTooLarge):
+		return http.StatusRequestEntityTooLarge
 
 	// ---------------------------------------------------------------------
 	// 422 Unprocessable Entity
 	// ---------------------------------------------------------------------
 	case errors.Is(err, ErrDocumentEmpty),
 		errors.Is(err, ErrDocumentInaccessible),
+		errors.Is(err, ErrNotHTML),
+		errors.Is(err, ErrNoContent),
 		errors.Is(err, ErrChunkingFailed):
 
 		return http.StatusUnprocessableEntity
@@ -144,6 +160,7 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrDimensionMismatch),
 		errors.Is(err, ErrRetrievalFailed),
 		errors.Is(err, ErrIndexingFailed),
+		errors.Is(err, ErrUpstreamStatus),
 		errors.Is(err, ErrVectorSearchFailed):
 
 		return http.StatusBadGateway
@@ -192,7 +209,7 @@ func HandlerError(c *gin.Context, err error) {
 	if err == nil {
 		return
 	}
-
+	fmt.Println("error>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>", err)
 	status := HTTPStatus(err)
 
 	if status >= http.StatusInternalServerError {

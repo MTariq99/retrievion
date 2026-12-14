@@ -10,11 +10,13 @@ import (
 	"go.uber.org/zap"
 
 	"github.com/mtariq99/retrievion/internal/config"
+	"github.com/mtariq99/retrievion/internal/connectors/web"
 	"github.com/mtariq99/retrievion/internal/document"
 
 	"github.com/mtariq99/retrievion/internal/embedding"
 	"github.com/mtariq99/retrievion/internal/ingestion"
 	"github.com/mtariq99/retrievion/internal/notifications"
+	"github.com/mtariq99/retrievion/internal/sources"
 	"github.com/mtariq99/retrievion/internal/storage"
 	"github.com/mtariq99/retrievion/internal/tokenizer"
 
@@ -60,6 +62,7 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 		ingestion.NewRepository,
 		ingestion.NewPDFParser,
 		ingestion.NewDOCXParser,
+		ingestion.NewSnapshotJSONParser,
 		ingestion.NewParserRegistry,
 		wire.Bind(new(ingestion.Parser), new(*ingestion.ParserRegistry)),
 
@@ -69,6 +72,15 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 		ingestion.NewPipeline,
 		ingestion.NewWorker,
 		ingestion.NewRecoveryWorker,
+
+		// sources (web pages / databases)
+		web.NewFetcher,
+		wire.Bind(new(sources.PageFetcher), new(*web.Fetcher)),
+		sources.NewRepository,
+		sources.NewSQLIngester,
+		wire.Bind(new(sources.Ingester), new(*sources.SQLIngester)),
+		wire.Bind(new(sources.ObjectStore), new(objectstorage.Storage)),
+		sources.NewWorker,
 	)
 
 	return nil, nil, nil

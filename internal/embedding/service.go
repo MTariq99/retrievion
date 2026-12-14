@@ -20,7 +20,13 @@ type Service struct {
 }
 
 func NewService(provider Provider, logger *zap.Logger) *Service {
-	return &Service{provider: provider, logger: logger}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+	return &Service{
+		provider: provider,
+		logger:   logger,
+	}
 }
 
 func (s *Service) Metadata() models.EmbeddingModelMetadata {
@@ -46,6 +52,14 @@ func (s *Service) Embed(ctx context.Context, texts []string) ([][]float32, error
 			return nil, fmt.Errorf("embed batch [%d:%d]: %w", start, end, err)
 		}
 
+		if len(batchVectors) != len(batch) {
+			return nil, fmt.Errorf(
+				"embedding provider returned %d vectors for %d texts",
+				len(batchVectors),
+				len(batch),
+			)
+		}
+
 		vectors = append(vectors, batchVectors...)
 	}
 
@@ -62,11 +76,33 @@ func (s *Service) embedWithRetry(ctx context.Context, batch []string) ([][]float
 	for attempt := 0; attempt <= consts.MaxRetries; attempt++ {
 		if attempt > 0 {
 			delay := backoffWithJitter(attempt)
-			s.logger.Warn("retrying embedding request", zap.Int("attempt", attempt), zap.Duration("delay", delay), zap.Error(lastErr))
+
+			var provErr *ProviderError
+			if errors.As(lastErr, &provErr) && provErr.RetryAfter > 0 {
+				jitter := time.Duration(rand.Float64() * 0.2 * float64(provErr.RetryAfter))
+
+				delay = provErr.RetryAfter + jitter
+			}
+			fields := []zap.Field{
+				zap.String("provider", "gemini"),
+				zap.Int("attempt", attempt),
+				zap.Duration("delay", delay),
+			}
+
+			if errors.As(lastErr, &provErr) {
+				fields = append(fields, zap.Int("http_status", provErr.StatusCode), zap.String("error_code", provErr.Code), zap.String("error_message", provErr.Message), zap.Bool("retryable", provErr.Retryable()), zap.Duration("server_retry_after", provErr.RetryAfter))
+			} else {
+				fields = append(fields, zap.String("error_category", errorCategory(lastErr)))
+			}
+
+			s.logger.Warn("retrying embedding request", fields...)
+
+			timer := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
+				timer.Stop()
 				return nil, ctx.Err()
-			case <-time.After(delay):
+			case <-timer.C:
 			}
 		}
 
@@ -77,6 +113,9 @@ func (s *Service) embedWithRetry(ctx context.Context, batch []string) ([][]float
 		if err == nil {
 			s.logger.Debug("embedding batch succeeded", zap.Int("batch_size", len(batch)), zap.Duration("duration", duration))
 			return vectors, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
 		}
 
 		lastErr = err
@@ -97,4 +136,21 @@ func backoffWithJitter(attempt int) time.Duration {
 	}
 	jitter := backoff * (0.5 + rand.Float64()*0.5) // 50–100% of computed backoff
 	return time.Duration(jitter)
+}
+
+func errorCategory(err error) string {
+	if errors.Is(err, context.Canceled) {
+		return "context_canceled"
+	}
+
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "context_deadline_exceeded"
+	}
+
+	var provErr *ProviderError
+	if errors.As(err, &provErr) {
+		return "provider_error"
+	}
+
+	return "unknown"
 }
