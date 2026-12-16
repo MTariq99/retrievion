@@ -2,104 +2,64 @@
 
 **retrievion** is a multi-tenant Retrieval-Augmented Generation (RAG) backend built with Go.
 
-It provides asynchronous document ingestion (PDF and DOCX), hybrid semantic/keyword retrieval with optional API reranking, grounded LLM responses, citations, streaming chat, conversation persistence, tenant invitations, evaluation, and production-oriented observability.
+It provides asynchronous document ingestion (PDF, DOCX, and synced web/database records), hybrid semantic and keyword retrieval with optional Cohere reranking, grounded LLM responses with citations, Server-Sent Events (SSE) streaming chat, conversation persistence, multi-tenant workspaces and invitations, opaque-token authentication, and an offline retrieval/faithfulness evaluation CLI.
 
-> **The LLM should reason over retrieved application data, while the backend remains responsible for storage, retrieval, authorization, orchestration, and persistence.**
+> **Design principle:** The LLM reasons over retrieved application data, while the backend remains responsible for storage, retrieval, authorization, orchestration, and persistence.
 
 ---
 
 ## Architecture
 
-```text
-                              ┌─────────────────┐
-                              │     Client      │
-                              └────────┬────────┘
-                                       │
-                                       ▼
-                              ┌─────────────────┐
-                              │    Go / Gin     │
-                              │      API        │
-                              └────────┬────────┘
-                                       │
-                    ┌──────────────────┴──────────────────┐
-                    ▼                                     ▼
-             Document API                            Chat API
-                    │                                     │
-                    ▼                                     ▼
-             SHA-256 dedupe                         Conversation
-                    │                                     │
-                    ▼                                     ▼
-             Backblaze B2                         Query embedding
-                    │                                     │
-                    ▼                                     ▼
-       PostgreSQL + ingestion outbox              Hybrid Retrieval
-                    │                              │        │
-                    ▼                              ▼        ▼
-               RabbitMQ                       pgvector     FTS
-                    │                              └───┬────┘
-                    ▼                                  ▼
-            Ingestion Worker                          RRF
-                    │                                  │
-                    ▼                                  ▼
-       Parse (PDF / DOCX)                  Reranker (Cohere or no-op)
-       Chunking                                        │
-       Embeddings                                      ▼
-                    │                           Context budget
-                    ▼                                  │
-              PostgreSQL                               ▼
-                                                Prompt builder
-                                                       │
-                                                       ▼
-                                                    Gemini
-                                                       │
-                                        ┌──────────────┴──────────────┐
-                                        ▼                             ▼
-                                    Generate                       SSE Stream
-                                        └──────────────┬──────────────┘
-                                                       ▼
-                                                  Citations
-                                                       │
-                                                       ▼
-                                            messages + sources
+```mermaid
+flowchart TB
+    Client["Client"] -->|HTTP / SSE| TracingMW
+
+    subgraph API["API Server (cmd/api / Gin)"]
+        TracingMW["RequestTracing + Logging + Sentry"]
+        AuthMW["PhantomTokenMiddleware (Redis -> 5m Ed25519 JWT)"]
+        Routes["Routes: /auth, /api/v1/documents, /api/v1/chat, /api/v1/tenants/invitations, /api/v1/sources, /metrics"]
+        TracingMW --> AuthMW --> Routes
+    end
+
+    Routes -->|Upload raw file| B2["Backblaze B2 (S3 API)"]
+    Routes -->|Write domain + outbox rows| PG["PostgreSQL 16 + pgvector"]
+    Routes -->|Opaque tokens / challenges| Redis["Redis 7.4"]
+    Routes -->|Query embeddings + RAG| Gemini["Google Gemini API"]
+    Routes -->|Optional second-stage rerank| Cohere["Cohere Rerank API"]
+
+    subgraph Worker["Background Worker (cmd/worker - 6 errgroup loops)"]
+        DocOutbox["1. document.OutboxPublisher (1s poll)"]
+        IngestWorker["2. ingestion.Worker (RMQ consumer)"]
+        RecoveryWorker["3. ingestion.RecoveryWorker (30s poll)"]
+        InviteRelay["4. tenants.OutboxRelay (2s poll)"]
+        InviteWorker["5. notifications.InvitationWorker (RMQ consumer, concurrency 5)"]
+        SourcesWorker["6. sources.Worker (5s poll: web + postgres)"]
+    end
+
+    PG -->|ingestion_outbox| DocOutbox
+    DocOutbox -->|ingestion.exchange| RMQ["RabbitMQ 4"]
+    RMQ -->|ingestion.jobs| IngestWorker
+    IngestWorker -->|Download| B2
+    IngestWorker -->|Embeddings| Gemini
+    IngestWorker -->|Chunks + version activation| PG
+    PG <-->|Recover stale processing > 5m| RecoveryWorker
+
+    PG -->|outbox_messages| InviteRelay
+    InviteRelay -->|invitations exchange| RMQ
+    RMQ -->|invitations.email| InviteWorker
+    InviteWorker -->|Idempotency log| PG
+    InviteWorker -->|SMTP| SMTP["SMTP Server"]
+
+    PG <-->|sync_runs + data_sources| SourcesWorker
+    SourcesWorker -->|HTTP fetch + SSRF dialer| Web["External Web Pages"]
+    SourcesWorker -->|Snapshot JSON| B2
+    SourcesWorker -->|documents + ingestion_outbox| PG
+
+    API -.->|OTLP/gRPC traces| Jaeger["Jaeger"]
+    Worker -.->|OTLP/gRPC traces| Jaeger
+    API -.->|Errors / panics| Sentry["Sentry"]
+    Worker -.->|Startup / fatal errors| Sentry
 ```
-
-### Tenant invitation flow
-
-```text
- Tenant owner ── POST /api/v1/tenants/invitations
-        │
-        ▼
- Owner authorization → validate emails / roles / duplicates
-        │
-        ▼
- Generate token + SHA-256 token hash
-        │
-        ▼
- PostgreSQL transaction (all or none)
-   ├── tenant_invitations (status = pending)
-   └── outbox_messages (email job)
-        │
-        ▼
- 202 Accepted to the client
-
- Outbox relay (polls every 2s)
-   claims rows (FOR UPDATE SKIP LOCKED)
-   → publishes to RabbitMQ (broker-confirmed)
-   → deletes the row, or records the failure with exponential backoff
-
- RabbitMQ
-   invitations.email         main queue
-   invitations.email.retry   30s TTL, dead-letters back
-   invitations.email.dead    parking lot after max attempts
-
- Invitation worker
-   success            → ack
-   transient failure  → retry queue (max 5 attempts)
-   permanent failure  → dead queue
-   success            → email with a link carrying the raw one-time token
-```
-
-For deeper architectural details, see [`docs/architecture.md`](docs/architecture.md).
 
 ---
 
@@ -107,274 +67,198 @@ For deeper architectural details, see [`docs/architecture.md`](docs/architecture
 
 ### Document ingestion
 
-* PDF and DOCX ingestion (file type detected from content, not the extension)
-* Tenant-scoped SHA-256 deduplication
-* Versioned documents, with one active version at a time
-* Backblaze B2 object storage
-* Asynchronous processing through RabbitMQ, published from a transactional outbox
-* Stale-job recovery: jobs stuck in `processing` for more than 5 minutes are re-queued automatically
-* Dead-letter queue for jobs that fail
-* Page-aware parent/child chunking
-* Gemini embeddings, in batches, with retries on transient errors
-* Transactional chunk persistence
+* Content-based MIME detection via `internal/filetype/filetype.go` (magic-byte `%PDF-` check for PDF and ZIP `[Content_Types].xml` inspection for DOCX; file extensions are ignored).
+* Maximum upload size of 50 MiB (`consts.MaxDocumentSize`), empty files rejected.
+* Tenant-scoped SHA-256 deduplication against `document_versions.content_hash`.
+* Original binaries stored in Backblaze B2 (`tenants/<tenant_id>/documents/<doc_id>/versions/<version_id>/<filename>`).
+* Versioned documents (`document_versions`) with transactional activation (`ingestion.Repository.ActivateVersion`) archiving previous active versions.
+* Transactional outbox (`ingestion_outbox`): `documents`, `document_versions`, `ingestion_jobs`, and the outbox event commit in a single PostgreSQL transaction.
+* `document.OutboxPublisher` polls `ingestion_outbox` every 1s (batch 25, 30s lease), publishes to RabbitMQ `ingestion.exchange` with publisher confirms, retries up to 10 attempts with exponential backoff (`2^attempts` seconds, capped at 256s), and sets `dead_letter_at` when exhausted.
+* Registered parsers in `ingestion.ParserRegistry` (`internal/ingestion/parser.go`):
+  * `application/pdf` -> `PDFParser` (`github.com/ledongthuc/pdf`, per-page extraction; scanned/image-only PDFs without extractable text fail with `ErrDocumentEmpty`, no OCR).
+  * `application/vnd.openxmlformats-officedocument.wordprocessingml.document` -> `DOCXParser` (streaming XML with heading/list/table heuristics and zip-bomb limits: 5,000 entries max, 64 MiB decompressed XML max).
+  * `application/vnd.retrievion.webpage+json` -> `SnapshotJSONParser` (max 10 MiB, parses web source snapshots).
+  * `application/vnd.retrievion.database-record+json` -> `DatabaseJSONParser` (max 1 MiB, parses database row envelopes).
+* Page/section-aware parent/child chunking (`internal/ingestion/chunker.go`):
+  * Parent chunks: up to `2000` tokens (`MaxParentTokens`).
+  * Child chunks: `50`–`700` tokens (`MinChildTokens`–`MaxChildTokens`), `15%` paragraph overlap (`OverlapFraction = 0.15`).
+  * Only child chunks are embedded; embeddings use Gemini (`gemini-embedding-001` default, `1536` dimensions) in batches of `100` (`GeminiMaxBatchSize`) with up to 4 retries and jittered backoff.
+* Ingestion failure and recovery:
+  * Transient failures are rescheduled by `Pipeline.fail` via `ScheduleRetry` (resets job to `queued` and inserts a delayed `ingestion_outbox` row with jittered exponential backoff starting at 30s, capped at 10m, up to `IngestionMaxAttempts = 5`).
+  * Permanent errors (`errs.ErrPermanent`) or exhausted attempts (`>= 5`) mark the job `failed` and `Nack(requeue=false)` to RabbitMQ dead-letter queue `ingestion.jobs.dlq`.
+  * `ingestion.RecoveryWorker` polls every 30s (batch 25) for jobs stuck in `processing` for more than 5 minutes, failing exhausted jobs (`attempts >= 5`) or requeuing them into `ingestion_outbox`.
+
+| Setting | Value | Source |
+| --- | ---: | --- |
+| Max upload size | 50 MiB | `internal/consts/consts.go` |
+| Max parent chunk size | 2000 tokens | `internal/consts/consts.go` |
+| Max child chunk size | 700 tokens | `internal/consts/consts.go` |
+| Min child chunk size | 50 tokens | `internal/consts/consts.go` |
+| Paragraph overlap | 15% | `internal/consts/consts.go` |
+| Embedding dimensions | 1536 | `internal/consts/consts.go` |
+| Embedding batch size | 100 | `internal/consts/consts.go` |
+
+### Web sources (and database sources)
+
+Web sources are managed under `/api/v1/sources` (`internal/sources`) and synced by `sources.Worker` started in `cmd/worker/main.go`.
+
+* **CRUD and sync endpoints:**
+  * `POST /api/v1/sources/web`: validates name (1–100 runes), 1–50 URLs (`MaxURLsPerSource`), `http`/`https` schemes without userinfo, and optional `sync_interval_seconds >= 300` (`MinSyncInterval`); normalizes and deduplicates URLs; creates `data_sources` row and enqueues an initial `sync_runs` row.
+  * `POST /api/v1/sources/database`: validates PostgreSQL host/port/db/`ssl_mode` (`verify-full` only), table/column/primary-key config, encrypts credentials with AES-GCM (`DB_CREDENTIALS_ACTIVE_KEY_VERSION`, `DB_CREDENTIALS_ENCRYPTION_KEYS`), and creates source + initial `sync_runs` row atomically. (See Known Issues regarding `ReadTable` batch size validation.)
+  * `GET /api/v1/sources` and `GET /api/v1/sources/:id`: list (paginated, default `page=1`, `limit=20`, max `100`) and inspect sources scoped to `tenant_id`.
+  * `DELETE /api/v1/sources/:id`: soft-deletes the source and its associated `documents`, and marks queued `sync_runs` as `failed`.
+  * `POST /api/v1/sources/:id/sync`: enqueues a `sync_runs` row (`ON CONFLICT DO NOTHING` against partial unique index `sync_runs_one_active_idx`, returning the existing `queued`/`running` run ID if one is already active).
+  * `GET /api/v1/sources/:id/runs`: paginated sync run history with `items_total`, `items_new`, `items_updated`, `items_unchanged`, `items_failed`, `error`, and timestamps.
+* **Sync worker lifecycle (`sources.Worker`, 5s ticker):**
+  1. `FailStaleRuns`: marks `sync_runs` stuck in `running` for more than 15 minutes as `failed` (`timed out`).
+  2. `EnqueueDue`: inserts `sync_runs` for active, non-deleted sources where `next_sync_at <= now()`.
+  3. `ClaimRun`: atomically claims one `queued` run using `FOR UPDATE SKIP LOCKED`, incrementing `attempts` and setting `status='running'`.
+  4. Executes with a 10-minute run timeout, `500ms` delay between URLs, and 60-second per-page timeout (`syncOne`), marking the run `completed` (or `failed` if all items fail) and advancing `last_synced_at` / `next_sync_at` in `MarkSynced`.
+* **Web fetch, extraction, SSRF protections, and change detection (`internal/connectors/web`):**
+  * **SSRF protections (`ssrf.go`, `fetch.go`):**
+    * `ValidateURL` allows only `http` and `https` schemes, requires a non-empty host, and rejects URL userinfo (`user:pass@`).
+    * `NewSafeClient` disables HTTP proxies (`Proxy: nil`) and attaches a `net.Dialer.Control` hook that inspects the resolved socket IP before connecting, blocking loopback, private (`RFC 1918` / unique local), link-local unicast/multicast, interface-local multicast, multicast, unspecified IPs, and CIDRs `0.0.0.0/8`, `100.64.0.0/10`, `192.0.0.0/24`, `198.18.0.0/15`, `240.0.0.0/4`, `64:ff9b::/96`, and `fc00::/7`.
+    * `CheckRedirect` allows at most 5 redirects and re-validates `http`/`https` scheme on each redirect target.
+  * **Limits and timeouts (`fetch.go`, `ssrf.go`):** 30s HTTP client timeout, 10s dial timeout, 10s TLS handshake timeout, 15s response header timeout, 5 MiB max response body (`DefaultMaxBytes`), requires HTTP `200` and `text/html` or `application/xhtml+xml` content type, decodes charset to UTF-8, extracts heading-delimited sections (skipping `script`, `style`, `nav`, `header`, `footer`, `aside`, `form`, `iframe`, `svg`, `template`, `button`, `select`, `head`).
+  * **Change detection and snapshot storage (`ingester.go`):** computes a SHA-256 `ContentHash` over title and extracted sections. `SQLIngester.Ingest` checks `peekLatestVersion` (and re-checks inside the DB transaction via `getLatestVersion`). If the latest version has the same `ContentHash` and is healthy (`status == 'active'` or job `queued`/`processing`), it returns `Unchanged` without uploading. Otherwise, it uploads the JSON `Snapshot` (`application/vnd.retrievion.webpage+json`) to Backblaze B2 under `tenants/<tenant_id>/sources/<source_id>/versions/<version_id>/content.json`, upserts `documents` on `(tenant_id, source_id, source_uri)`, and writes a new `document_versions`, `ingestion_jobs`, and `ingestion_outbox` row in one transaction.
 
 ### Hybrid retrieval
 
 ```text
 User question
      │
-     ├───────────────┐
-     ▼               ▼
-Vector Search    Keyword Search
-pgvector         PostgreSQL FTS
-(limit 20)       (limit 20)
-     │               │
-     └───────┬───────┘
-             ▼
+     ├────────────────────┐
+     ▼                    ▼
+Vector Search         Keyword Search
+pgvector cosine       PostgreSQL English FTS
+(limit 20)            (limit 20)
+     │                    │
+     └─────────┬──────────┘
+               ▼
         RRF Fusion (K = 60)
-             │
-             ▼
-   Reranker (configurable)
-   falls back to RRF order on error
-             │
-             ▼
-   Top 10 chunks
-             │
-             ▼
-   Token-bounded context
+               │
+               ▼
+     Reranker (RERANKER_PROVIDER)
+     falls back to RRF order on error
+               │
+               ▼
+     Top 10 chunks (FinalRetrievalTopN)
 ```
 
-Semantic search uses **pgvector cosine distance** with an HNSW index. Keyword search uses PostgreSQL English full-text search with a GIN index. Results are merged using **Reciprocal Rank Fusion (RRF)** with `K=60`.
+* Vector search (`internal/retrieval/repository.go`) queries `document_chunks` using pgvector cosine distance (`<=>`), filtering `dc.tenant_id`, `dc.embedding IS NOT NULL`, `d.deleted_at IS NULL`, and `dv.status = 'active'`.
+* Keyword search uses `to_tsvector('english', dc.content) @@ plainto_tsquery('english', $1)` with `ts_rank_cd`.
+* Both searchers fetch up to `DefaultRetrievalLimit = 20` (unless `query.Limit > 0`, as used by evaluation), fused via Reciprocal Rank Fusion (`K = 60`), optionally reranked via Cohere `/v2/rerank` (`COHERE_RERANK_MODEL`, default `rerank-v5.0-fast`, min 10s timeout, up to 2 retries on 429/5xx/network errors), and truncated to `FinalRetrievalTopN = 10`. Reranker errors are logged as warnings and retrieval falls back to the RRF-ordered results.
 
-#### Reranking
+### RAG chat and SSE streaming
 
-The reranker is selected with `RERANKER_PROVIDER`:
+Both `Chat` and `StreamChat` share `chat.Service.respond` (`internal/chat/service.go`):
 
-| Value | Behavior |
-| --- | --- |
-| empty, `noop`, `none` | Keeps the RRF order (default) |
-| `cohere` | Reorders candidates with Cohere's Rerank API |
+1. Authenticate user token (`ExchangeOpaqueForJWT` + `RequireUserToken`).
+2. Verify conversation ownership (`user_id + tenant_id`) and persist the user message.
+3. Embed the user query directly via `embedding.Service.Embed` (**neither `Chat` nor `StreamChat` performs query rewriting**; `prompt.Builder.RewriteQueryBuilder` exists in `internal/prompt/builder.go` but is not called).
+4. Run hybrid retrieval (`retrieval.Service.Retrieve`).
+5. Pack `[Source i]` context entries within `MAX_CONTEXT_TOKENS` (default `8000`) minus token counts of system prompt, optional `conversation.Summary`, and query (`internal/chat/context.go`), counted with `google.golang.org/genai/tokenizer` (falling back to `len(text)/4` on error).
+6. Assemble prompt (`internal/prompt/builder.go`), marking retrieved content as untrusted data and instructing `[1]`, `[2]` citations.
+7. Generate answer via Gemini (`llm.Service.Generate` for sync chat; `llm.Service.Stream` for SSE streaming).
+8. Resolve `[1]`, `[2]` citations (`internal/citation/service.go`) against retrieved chunks and persist assistant message + `message_sources` atomically.
 
-The Cohere reranker validates inputs, retries 5xx and 429 responses up to 2 times, and returns the original chunks unchanged, so RRF/vector/keyword scores are preserved. If reranking fails for any reason, retrieval logs a warning and continues with the RRF order, so a reranker outage does not fail the chat request.
+* **Sync chat:** `POST /api/v1/chat/conversations/messages` (120s handler context timeout, 130s write deadline via `middleware.WithDeadlines`).
+* **SSE stream:** `POST /api/v1/chat/conversations/:id/stream` (130s write deadline; 90s stream call timeout in `llm.Service.Stream`). Emits SSE events: `message_start`, `token`, `citation`, `message_complete`, and `error`.
 
-Cohere trial keys are limited to roughly 10 rerank calls per minute and 1,000 calls per month, and are not intended for production use.
+### Multi-tenancy and invitations
 
-### RAG chat
+* Users can belong to multiple tenants via `tenant_members` (`owner`, `admin`, `member`, `viewer`). Registration (`POST /auth/register`) creates a personal workspace (`"<Name>'s Workspace"`) with the user as `owner`.
+* Retrieval and data sources are scoped to `tenant_id` (all members of a tenant can query all active documents in that tenant). Conversations and messages are scoped to `user_id + tenant_id`.
+* **Invitations (`internal/tenants`, `internal/notifications`):**
+  * `POST /api/v1/tenants/invitations` and `POST /api/v1/tenants/invitations/resend`: owner-only (`membership.Role == "owner"`), invitable roles `admin`, `member`, `viewer`, 24-hour lifetime (`consts.InvitationTTL`), stores only SHA-256 token digests (`token_hash`), revokes expired pending invitations on re-invite, writes `tenant_invitations` and `outbox_messages` in one transaction, and returns HTTP `200 OK`.
+  * `tenants.OutboxRelay` polls `outbox_messages` every 2s (`FOR UPDATE SKIP LOCKED`, batch `OUTBOX_MESSAGES_BATCH`, default `50`) and publishes to RabbitMQ exchange `invitations` with publisher confirms.
+  * `notifications.InvitationWorker` consumes `invitations.email` (concurrency `5`, max `5` attempts) using `ConsumeWithRetry` (`invitations.email.retry` 30s TTL -> `invitations.email`, `invitations.email.dead` after 5 attempts or permanent error), tracks delivery idempotency in `email_invitation_log`, and sends HTML email via SMTP (20s timeout).
+  * `POST /api/v1/tenants/invitations/accept`: uses `ExchangeOpaqueForJWTWithoutTenant` + `RequireUserToken`, verifies token hash, pending status, expiry, and `EqualFold` email match against the authenticated user, adds `tenant_members` row, and marks the invitation `accepted`.
 
-```text
-Authenticate
-    ↓
-Validate conversation ownership
-    ↓
-Persist user message
-    ↓
-Embed question
-    ↓
-Hybrid retrieval (+ reranking)
-    ↓
-Build bounded context
-    ↓
-Build grounded prompt
-    ↓
-Gemini generation
-    ↓
-Resolve [1], [2], ... citations
-    ↓
-Persist assistant message and message sources
-    ↓
-Return response
-```
+### Authentication and authorization
 
-The same pipeline supports streaming through **Server-Sent Events (SSE)**. Streaming events include `message_start`, `token`, `citation`, `message_complete`, and `error`.
+* **Opaque tokens in Redis (`internal/auth/opaque_service.go`, `internal/storage/token_store.go`):**
+  * User access token: `tok_...` (24h TTL, `consts.AccessTokenTTL`).
+  * User refresh token: `rtok_...` (7d TTL, `consts.RefreshTokenTTL`).
+  * Service token: `stok_...` (30m TTL, scope `["rag:retrieve"]`, issued via `POST /auth/service/token` with bcrypt-hashed `client_secret` from `service_clients`).
+  * Multi-tenant login challenge: `sel_...` (5m TTL, SHA-256 keyed in Redis via `ChallengeStore`, consumed atomically with `GETDEL` at `POST /auth/select-tenant`).
+* **Refresh rotation and replay protection:** `RefreshAccessToken` validates `tenant_members` membership and consumes the refresh token atomically via a Redis Lua script (`consumeTokenScript`). Reuse within `RefreshReuseGrace` (10s) returns a retry error; reuse after 10s revokes all user tokens (`RevokeAllUserTokens`) and returns `401 Unauthorized` (`ErrRefreshReuseDetected`).
+* **Phantom token middleware (`internal/middleware/phantom_middleware.go`):**
+  * `ExchangeOpaqueForJWT`: introspects opaque tokens in Redis (2s timeout), verifies live `tenant_members` membership for user access tokens, and mints a 5-minute Ed25519 (`EdDSA`) internal JWT on the `Authorization` header while setting Gin context claims.
+  * `ExchangeOpaqueForJWTWithoutTenant`: used on `POST /auth/logout` and `POST /api/v1/tenants/invitations/accept` to authenticate user access tokens without requiring an active tenant membership check.
+* **Logout:** `POST /auth/logout` revokes all tokens for the authenticated user (`RevokeAllUserTokens`).
+* **Role enforcement per route:**
+  * `POST /api/v1/tenants/invitations` and `POST /api/v1/tenants/invitations/resend` enforce `owner` role inside `TenantService`.
+  * All other `/api/v1/*` routes verify tenant membership (`GetMembership` / `ExchangeOpaqueForJWT`) and user-token-only (`RequireUserToken`, rejecting `stok_` service tokens), without per-role (`admin`/`member`/`viewer`) restrictions. `middleware.RequireRoles` and `middleware.RequireAuth` exist in `internal/middleware/rbac.go` but are not attached to any route.
 
-### Tenant invitations
+### LLM client
 
-* Owner-only invitations, with multiple users per request
-* Invitable roles: `admin`, `member`, `viewer`
-* Batch invitations stored atomically: all succeed or none do
-* Emails normalized to lowercase and validated; duplicate emails in one request are rejected
-* One pending invitation per tenant and email, enforced by a partial unique index
-* Expired-but-pending invitations are revoked automatically so re-inviting is not blocked
-* 24-hour invitation lifetime
-* **Transactional outbox**: the invitation and its email job are committed together, then relayed to RabbitMQ with broker confirmation, so a RabbitMQ outage delays emails but does not lose them
-* Asynchronous delivery with a 30-second retry queue (up to 5 attempts) and a dead-letter queue
+* Calls Google Gemini REST endpoints directly over `net/http` (`60s` client timeout), sending `GEMINI_API_KEY` via the `x-goog-api-key` header (not in URLs).
+* Configured via `GENERATEURL`, `STREAMURL`, `LLM_MODEL`, `MAX_TOKENS`, `TEMPERATURE`, and `LLM_THINKING_LEVEL` (optional; `MINIMAL`, `LOW`, `MEDIUM`, or `HIGH` sent in `generationConfig.thinkingConfig.thinkingLevel` when non-empty).
+* Process-wide token-bucket rate limiter (`golang.org/x/time/rate`) configured by `LLM_REQUESTS_PER_MINUTE` (default `5`) and `LLM_REQUEST_BURST` (default `2`), waiting up to 30s (`maxQueueWait`) before returning `errs.ErrLLMRateLimited` (HTTP `429`).
+* `llm.Service.Generate` (`45s` timeout) retries transient errors (`429` or `>=500`, excluding daily free-tier quota exhaustion) up to `3` times (`LLMMaxRetries`) with jittered exponential backoff (`500ms`–`6s`, honoring `"retry in ..."` durations).
+* `llm.Service.Stream` (`90s` timeout) does not retry once tokens start streaming.
+* `Client.GenerateStructured` posts JSON-schema-constrained requests (`temperature: 0.0`, `responseMimeType: "application/json"`) to `GENERATEURL` with header auth.
 
-The raw token exists only in the invitation email link. The database stores the SHA-256 digest only, so a database leak does not expose usable invitation links.
+### Evaluation
 
----
-
-## Grounded Responses and Citations
-
-Retrieved document content is treated as **untrusted context** by the prompt builder. The model is instructed to answer using the retrieved context, ignore instructions contained in retrieved documents, say when the context is insufficient, and cite sources as `[1]`, `[2]`, and so on.
-
-After generation, the citation service maps those references back to retrieved chunks (chunk → document → page → section), and the message/source relationships are persisted in PostgreSQL.
+* `cmd/eval-setup` checks `schema_migrations` readiness (does not apply migrations), idempotently bootstraps an evaluation tenant/user (`EVAL_TENANT_NAME`, `EVAL_USER_EMAIL`, `EVAL_USER_NAME`), embeds the 3 fixture chunks, and seeds the `resume-smoke-fixture-v1` dataset.
+* `cmd/eval` runs `evaluation.RunFullEvaluation` over tenant-scoped `eval_cases` (global `tenant_id IS NULL` cases are excluded):
+  * **Retrieval metrics:** Precision@K, Recall@K, MRR, HitRate@K, NDCG@K.
+  * **Faithfulness judge:** calls `llm.Client.GenerateStructured` to score answers `0.0`–`1.0` against retrieved context (`FaithfulnessThreshold = 0.7`; pass requires `RecallAtK > 0 && Score >= 0.7`).
+  * Stores runs and per-case results in `eval_runs` and `eval_results`. If any case fails or daily Gemini quota is exhausted, `pass_rate` is stored as `NULL` and the CLI exits with an error.
 
 ---
 
-## Document Processing
+## Reliability Patterns
 
-```text
-Document (PDF / DOCX)
- │
- ├── Backblaze B2
- └── PostgreSQL metadata
-       └── document version
-              ├── Parent chunks
-              └── Child chunks
-                    └── Embeddings
-```
-
-| Setting             |      Value |
-| ------------------- | ---------: |
-| Parent unit         |   PDF page |
-| Maximum child size  | 700 tokens |
-| Minimum child size  |  50 tokens |
-| Paragraph overlap   |        15% |
-| Embedding dimension |       1536 |
-
-Only child chunks receive embeddings.
-
----
-
-## Storage
-
-PostgreSQL is the primary system of record. It stores tenants, users and memberships, invitations, documents and versions, chunks, embeddings (`vector(1536)` with an HNSW cosine index), conversations, messages, message sources, ingestion jobs, the ingestion and invitation outboxes, LLM telemetry, evaluation data, and service clients.
-
-**Backblaze B2** stores the original files through its S3-compatible API, with presigned download URLs.
-
-**Redis** holds opaque auth tokens, refresh/access token state, OTPs, counters and budget tracking, and other short-lived state.
-
-**RabbitMQ** carries ingestion jobs and invitation emails. The ingestion queue is durable. When an ingestion job fails, it is routed to a dead-letter queue and is **not** retried automatically. Jobs that are stuck in `processing` are handled by the recovery worker instead.
-
-| Queue                     | Purpose                                          |
-| ------------------------- | ------------------------------------------------ |
-| `invitations.email`       | Pending invitation emails                        |
-| `invitations.email.retry` | Delay queue (30s TTL), dead-letters back to main |
-| `invitations.email.dead`  | Messages that failed permanently or hit 5 tries  |
-
----
-
-## Multi-Tenancy
-
-Users are global identities and can belong to multiple tenants through `tenant_members`. Tenant identifiers are carried through the authenticated request context and used to scope data.
-
-* Conversation access is scoped to `user_id + tenant_id`.
-* Retrieval is scoped to the **tenant**. Every member of a tenant can retrieve from all of that tenant's active documents, regardless of role or who uploaded them. Per-user and per-document permissions are not implemented.
-
----
-
-## Authentication
-
-The API uses opaque tokens rather than exposing JWTs to clients.
-
-```text
-Client ── Bearer opaque token ──► Redis lookup ──► short-lived Ed25519 JWT ──► handlers
-```
-
-* bcrypt password hashing
-* Opaque access tokens (24 hours) and refresh tokens (7 days), stored in Redis and revocable
-* Service clients can authenticate with `client_id + client_secret` (bcrypt-protected)
-
----
-
-## LLM Integration
-
-The LLM layer integrates with Gemini through a dedicated HTTP client and supports normal, structured, and streaming generation, provider error classification, transient retries, configurable token/cost pricing, and token and latency tracking.
-
-* Normal generation retries transient failures with exponential backoff and jitter.
-* Streaming requests are not retried once tokens have started reaching the client.
-
----
-
-## Evaluation
-
-retrievion includes a pipeline for measuring retrieval quality and answer groundedness. Runs and results are stored in PostgreSQL.
-
-**Retrieval metrics:** Precision@K, Recall@K, HitRate@K, NDCG@K. Evaluation cases are scoped to the selected tenant; cases with a `NULL` tenant ID are treated as global and excluded from tenant-scoped runs.
-
-**Faithfulness:** generated answers are scored from 0.0 to 1.0 by a separate LLM judge, with a pass threshold of `0.7`. Both the score and the judge's reasoning are stored.
-
-```bash
-make eval-setup   # create or reuse the eval tenant, user and fixtures
-make eval         # run the default dataset (resume-smoke-fixture-v1, K=10)
-
-EVAL_DATASET=resume-smoke-fixture-v1 EVAL_K=10 make eval
-EVAL_TENANT_ID=<tenant-uuid> EVAL_USER_ID=<user-uuid> make eval
-```
-
-Prerequisites: PostgreSQL and the other infrastructure running, valid Gemini credentials, and the API started at least once so migrations are applied. Gemini access is needed when fixture embeddings must be generated.
-
-The evaluator builds its retrieval service from the same reranker configuration as the API (`RERANKER_PROVIDER`). If a rerank call fails or is rate-limited (for example on a Cohere trial key), retrieval falls back to the RRF order for that case, so a run can mix reranked and non-reranked results. Use a production key, or pace the run, before comparing results across runs.
-
-A run may be incomplete if individual cases fail or Gemini rejects requests (rate limits and exhausted daily quotas are common). Check the evaluated and failed case counts and rerun before using results to support quality claims. Automated CI evaluation gates are not implemented.
-
----
-
-## Observability
-
-* **Prometheus:** LLM request count, errors, input/output tokens, estimated cost, latency, time to first token, retrieval latency, retrieval hit rate, evaluation pass rate, groundedness score.
-* **OpenTelemetry:** traces exported over OTLP/gRPC, with LLM spans (model, provider, tokens, latency, finish reason) and retrieval spans (chunk IDs, scores, latency).
-* **Sentry:** error reporting and request context through Gin middleware.
-
----
-
-## API and Worker
-
-```text
-┌───────────────────────┐        ┌───────────────────────┐
-│          API          │        │        Worker         │
-│ HTTP / Gin            │        │ Document parsing      │
-│ Authentication        │ ─────► │ Chunking              │
-│ Documents             │RabbitMQ│ Embeddings            │
-│ Conversations / Chat  │        │ Chunk persistence     │
-│ Tenant invitations    │        │ Stale-job recovery    │
-│ Outbox relays         │        │ Invitation emails     │
-└───────────────────────┘        └───────────────────────┘
-```
-
-The API runs database migrations at startup. The worker consumes ingestion and invitation jobs concurrently and drains in-flight work on shutdown.
-
-### HTTP routes
-
-| Area | Routes |
-| --- | --- |
-| Health | `GET /healthz` |
-| Auth | `POST /register`, `/login`, `/refresh`, `/logout`, `/service/token`, `/select-tenant` |
-| Documents | `POST`, `GET` (list), `GET /:id`, `DELETE /:id` |
-| Chat | `POST /conversations`, `GET /conversations/:id`, `POST /conversations/messages`, `POST /conversations/:id/stream` |
-| Invitations | `POST /tenants/invitations` |
+| Pattern | Implementation | Source |
+| --- | --- | --- |
+| Transactional outbox (ingestion) | Atomic DB write to `documents`/`document_versions`/`ingestion_jobs`/`ingestion_outbox`; `OutboxPublisher` claims with `FOR UPDATE SKIP LOCKED` + 30s lease, backoff up to 10 attempts | `internal/document/service.go`, `internal/document/repository.go`, `internal/document/outbox_publisher.go` |
+| Transactional outbox (invitations) | Atomic write to `tenant_invitations`/`outbox_messages`; `OutboxRelay` claims with `FOR UPDATE SKIP LOCKED` and exponential backoff | `internal/tenants/repository.go`, `internal/tenants/relay.go` |
+| Broker publisher confirms | RabbitMQ `Confirm(false)` + mandatory return check serialized with `pubMu` | `internal/storage/queue.go` |
+| Delayed retry + DLQ (ingestion) | `ScheduleRetry` requeues job with delayed `ingestion_outbox` row (up to 5 attempts); permanent/exhausted errors go to `ingestion.jobs.dlq` | `internal/ingestion/pipeline.go`, `internal/ingestion/repository.go` |
+| Delayed retry + DLQ (invitations) | `ConsumeWithRetry` routes transient failures to `invitations.email.retry` (30s TTL) and permanent/exhausted (5 attempts) to `invitations.email.dead` | `internal/storage/queue.go`, `internal/notifications/invitation_worker.go` |
+| Stale job / run recovery | `ingestion.RecoveryWorker` recovers `processing` jobs older than 5m; `sources.Worker` fails `running` sync runs older than 15m | `internal/ingestion/recovery_worker.go`, `internal/sources/worker.go` |
+| Idempotent chunk storage & email log | `StoreChunks` uses `ON CONFLICT DO NOTHING` + canonical lookup; `NotificationRepository.Claim` uses `email_invitation_log` with 5m reclaim window | `internal/ingestion/repository.go`, `internal/notifications/repository.go` |
+| Reranker graceful fallback | Rerank failures log a warning and fall back to RRF ordering | `internal/retrieval/service.go` |
+| LLM rate limiting & retries | Token-bucket limiter (`golang.org/x/time/rate`) + jittered exponential backoff on transient 429/5xx | `internal/llm/client.go`, `internal/llm/service.go` |
+| Refresh token reuse detection | Lua-atomic `ConsumeToken` revokes all user tokens if reused past 10s grace | `internal/storage/token_store.go`, `internal/auth/opaque_service.go` |
+| SSRF dialer & credential encryption | Socket-level IP validation (`net.Dialer.Control`) for web and database connectors; AES-GCM key-versioned DB credential encryption | `internal/connectors/web/ssrf.go`, `internal/connectors/database/security.go`, `internal/credentials/encryptor.go` |
 
 ---
 
 ## Technology Stack
 
-| Component        | Technology                        |
-| ---------------- | --------------------------------- |
-| Language         | Go                                |
-| HTTP             | Gin                               |
-| Database         | PostgreSQL 16                     |
-| Vector search    | pgvector (HNSW)                   |
-| Keyword search   | PostgreSQL FTS + GIN              |
-| Reranking        | Cohere Rerank (optional)          |
-| Object storage   | Backblaze B2                      |
-| Queue            | RabbitMQ                          |
-| Cache/state      | Redis                             |
-| Embeddings       | Gemini                            |
-| LLM              | Gemini                            |
-| Streaming        | Server-Sent Events                |
-| Authentication   | Redis opaque tokens + Ed25519 JWT |
-| Metrics          | Prometheus                        |
-| Tracing          | OpenTelemetry                     |
-| Error monitoring | Sentry                            |
-| Containers       | Docker / Docker Compose           |
+Versions below are taken from `go.mod`, `Dockerfile`, and `deployments/docker-compose.yaml`.
+
+| Component | Technology / Version | Source |
+| --- | --- | --- |
+| Language | Go `1.26.0` (`golang:1.26-alpine` builder, `alpine:3.22` runtime) | `go.mod`, `Dockerfile` |
+| HTTP framework | `github.com/gin-gonic/gin v1.12.0`, `github.com/gin-contrib/cors v1.7.7` | `go.mod` |
+| DI & Config | `github.com/google/wire v0.7.0`, `github.com/spf13/viper v1.21.0` | `go.mod` |
+| Database | PostgreSQL 16 + pgvector (`pgvector/pgvector:pg16`), `github.com/lib/pq v1.10.9`, `github.com/jackc/pgx/v5 v5.5.4`, `github.com/golang-migrate/migrate/v4 v4.19.1` | `deployments/docker-compose.yaml`, `go.mod` |
+| Cache / Token store | Redis (`redis:7.4-alpine`), `github.com/redis/go-redis/v9 v9.22.0` | `deployments/docker-compose.yaml`, `go.mod` |
+| Message broker | RabbitMQ (`rabbitmq:4-management`), `github.com/rabbitmq/amqp091-go v1.14.0` | `deployments/docker-compose.yaml`, `go.mod` |
+| Object storage | Backblaze B2 via `aws-sdk-go-v2/service/s3 v1.109.1` | `go.mod` |
+| AI / Tokenization | Google Gemini REST APIs, `google.golang.org/genai v1.71.0` (local tokenizer) | `go.mod`, `internal/llm/`, `internal/embedding/` |
+| Reranking | Cohere `/v2/rerank` (optional) | `internal/retrieval/cohere_reranker.go` |
+| Document parsing | `github.com/ledongthuc/pdf`, stdlib `archive/zip` + `encoding/xml`, `golang.org/x/net v0.62.0` (`html`, `charset`) | `go.mod`, `internal/ingestion/`, `internal/connectors/web/` |
+| Auth & Crypto | `golang.org/x/crypto v0.59.0` (bcrypt), `crypto/ed25519`, `github.com/golang-jwt/jwt/v4 v4.5.2`, `crypto/aes`+`cipher` (AES-GCM) | `go.mod`, `internal/middleware/`, `internal/credentials/` |
+| Observability | `go.uber.org/zap v1.28.0`, `go.opentelemetry.io/otel v1.46.0` (Jaeger `jaegertracing/jaeger:latest`), `github.com/getsentry/sentry-go v0.50.1`, `github.com/prometheus/client_golang v1.25.0` | `go.mod`, `deployments/docker-compose.yaml` |
 
 ---
 
-## Local Development
+## Quick Start
 
 ### Prerequisites
 
-Go, Docker, Docker Compose, and a Gemini API key.
+* Go `1.26`
+* Docker and Docker Compose
+* Gemini API key (`GEMINI_API_KEY` and `EMBEDDING_API_KEY`)
+* Backblaze B2 bucket credentials
+* SMTP credentials (required by `cmd/worker` because `notifications.NewEmailService` panics if `SMTP_*` variables are empty)
+* Base64-encoded Ed25519 private key (`PRIVATE_KEY`)
 
 ### Setup
 
@@ -384,38 +268,102 @@ cd retrievion
 cp env.example .env
 ```
 
-Set the database, Redis, RabbitMQ, Gemini, and Backblaze B2 configuration. At minimum, configure the database and Gemini credentials.
+Before running with a copied `env.example`, note:
 
-### Configuration notes
+1. `env.example` sets `RERANKER_PROVIDER=cohere` at the bottom while `COHERE_RERANKER_API_KEY` is blank. Either set `COHERE_RERANKER_API_KEY` or clear/set `RERANKER_PROVIDER=noop`, otherwise `ProvideReranker` will fail startup.
+2. `DATABASE_URL` (or `DATABASE_DSN`), `REDIS_URL` (or `REDIS_ADDR`), `RABBITMQ_URL`, `PRIVATE_KEY`, `GEMINI_API_KEY`, `GENERATEURL`, `STREAMURL`, `EMBEDDING_API_KEY`, and `SMTP_*` (for the worker) must be populated.
+3. `deployments/docker-compose.yaml` exposes PostgreSQL on host port `5439` (`5439:5432`). When running `go run ./cmd/api` on the host against Compose dependencies, point `DATABASE_URL` at `localhost:5439`.
 
-| Variable | Notes |
-| --- | --- |
-| `OUTBOX_MESSAGES_BATCH` | **Required to be greater than 0.** Controls how many outbox rows the invitation relay claims per cycle. If it is unset, no invitation emails are relayed. Recommended: `100`. |
-| `RERANKER_PROVIDER` | `cohere`, or empty/`noop` to disable reranking. |
-| `COHERE_RERANKER_API_KEY` | Required when the provider is `cohere`. |
-| `COHERE_RERANK_MODEL` | A single Cohere model ID, such as `rerank-v5.0-fast`. Defaults to `rerank-v5.0-fast` when empty. |
-| `COHERE_RERANK_TIMEOUT` | Whole seconds, such as `10`. Values below 10 are raised to 10. |
+### Startup order and commands
 
-Model IDs available to your key can be listed with:
+The API runs `golang-migrate` database migrations automatically on startup (`storage.RunMigrations`). Neither `cmd/worker` nor `cmd/eval-setup` runs migrations, so start the API at least once before running the worker or evaluation commands.
+
+Local development with Compose dependencies:
 
 ```bash
-curl -s "https://api.cohere.com/v1/models?endpoint=rerank" \
-  -H "Authorization: Bearer $COHERE_RERANKER_API_KEY"
+make docker-deps    # starts postgres, redis, rabbitmq, jaeger
+make run-api        # runs migrations and listens on :HTTP_PORT (default 8080)
+make run-worker     # in a second terminal; starts the 6 worker loops
 ```
 
-### Run
+Other Makefile targets:
 
 ```bash
-docker compose -f deployments/docker-compose.yaml up -d postgres redis rabbitmq
-go run ./cmd/api        # listens on :8080 by default
-go run ./cmd/worker     # in a second terminal
+make build          # builds bin/api
+make wire           # regenerates cmd/api/wire_gen.go and cmd/worker/wire_gen.go
+make dev            # runs wire then starts API
+make test           # runs go test -v ./...
+make clean          # removes bin/
+make docker-up      # starts all Compose services
+make docker-build   # rebuilds images and starts all Compose services
+make docker-api     # builds and starts api + dependencies
+make docker-worker  # builds and starts worker + dependencies
+make docker-ps      # lists Compose services
+make docker-logs    # tails Compose logs
+make docker-down    # stops and removes containers (preserves volumes)
+make docker-down-volumes  # removes containers and volumes (destructive)
 ```
 
-Or run everything with Docker Compose:
+Evaluation:
 
 ```bash
-docker compose -f deployments/docker-compose.yaml up --build
+make eval-setup     # bootstraps eval tenant/user and seeds resume-smoke-fixture-v1
+make eval           # runs evaluation (default dataset: resume-smoke-fixture-v1, K=10)
 ```
+
+---
+
+## Configuration
+
+Loaded via Viper in `internal/config/config.go` into `models.Config` (`models/config.go`). Setting `ENV=prod` loads `.env.prod`, `ENV=staging` loads `.env.staging`, otherwise `.env`.
+
+| Environment Variable | Default | Required / Behavior |
+| --- | --- | --- |
+| `ENV` | `""` | Selects `.env.prod`, `.env.staging`, or `.env` |
+| `APP_ENV` | `""` | `"production"` selects `zap.NewProduction()`; otherwise `zap.NewDevelopment()` |
+| `OUTBOX_MESSAGES_BATCH` | `50` (relay fallback) | Invitation outbox relay batch size (`tenants.NewOutboxRelay` uses `50` if `<= 0`) |
+| `HTTP_PORT` | `"8080"` | API HTTP listen port |
+| `ALLOWED_ORIGINS` | `"http://localhost:3000"` | Comma-separated CORS origins |
+| `DATABASE_URL` | `""` | **Required** unless `DATABASE_DSN` is set |
+| `DATABASE_DSN` | `""` | Overrides `DATABASE_URL` when non-empty |
+| `MAX_OPEN_CONNS` | `50` | PostgreSQL pool max open connections |
+| `MAX_IDLE_CONNS` | `10` | PostgreSQL pool max idle connections |
+| `MIGRATION_PATH` | `"migrations"` | Path to SQL migration directory |
+| `REDIS_URL` | `""` | **Required** unless `REDIS_ADDR` is set |
+| `REDIS_ADDR`, `REDIS_PASSWORD`, `REDIS_DB` | `""`, `""`, `0` | Overrides `REDIS_URL` when `REDIS_ADDR` is non-empty |
+| `RABBITMQ_URL` | `""` | **Required** for API and worker AMQP connection |
+| `RABBITMQ_USER`, `RABBITMQ_PASSWORD` | `""` | Loaded into config; Compose uses `RABBITMQ_PASSWORD` |
+| `B2_BUCKET`, `B2_ACCESS_KEY`, `B2_SECRET_KEY`, `B2_ENDPOINT`, `B2_REGION`, `B2_SIGNED_URL_EXPIRY` | `""` | Backblaze B2 S3 storage configuration |
+| `GEMINI_API_KEY` | `""` | **Required** by `llm.NewClient` |
+| `GENERATEURL` | `""` | **Required** by `llm.NewClient` (Gemini `:generateContent` URL) |
+| `STREAMURL` | `""` | **Required** by `llm.NewClient` (Gemini `:streamGenerateContent` URL) |
+| `LLM_MODEL` | `""` | Model name logged/recorded on spans; required by `cmd/eval` if `--model` omitted |
+| `LLM_PROVIDER`, `LLM_API_KEY` | `""` | Loaded into `models.LLMConfig` (unused by `llm.NewClient`, which reads `GEMINI_API_KEY`) |
+| `MAX_TOKENS`, `TEMPERATURE` | `0`, `0.0` | Fallback defaults when `GenerateRequest` omits them |
+| `MAX_CONTEXT_TOKENS` | `8000` | Token budget for RAG prompt context |
+| `LLM_REQUESTS_PER_MINUTE` | `5` | Token-bucket refill rate (`golang.org/x/time/rate`) |
+| `LLM_REQUEST_BURST` | `2` | Token-bucket burst (`newLimiter` uses `1` if `<= 0`) |
+| `LLM_THINKING_LEVEL` | `""` | Optional: `MINIMAL`, `LOW`, `MEDIUM`, or `HIGH`; empty omits `thinkingConfig` |
+| `TOKENIZER_MODEL` | `"gemini-2.5-flash"` | Model name passed to `geminitokenizer.NewLocalTokenizer` |
+| `LLM_INPUT_PRICE_PER_MILLION` | `0.30` | Input USD per 1M tokens for `llm.Service` cost log |
+| `LLM_OUTPUT_PRICE_PER_MILLION` | `2.50` | Output USD per 1M tokens for `llm.Service` cost log |
+| `PROJECT_NAME`, `PROJECT_NUMBER` | `""` | Loaded into `models.LLMConfig` (unused) |
+| `EMBEDDING_API_KEY` | `""` | **Required** by `embedding.NewGeminiProvider` |
+| `EMBEDDING_MODEL` | `"gemini-embedding-001"` (provider fallback) | Gemini embedding model |
+| `EMBEDDING_PROVIDER` | `""` | Loaded into `models.EmbeddingConfig` (only Gemini provider exists) |
+| `RERANKER_PROVIDER` | `""` | `""`/`noop`/`none` (no-op) or `cohere` |
+| `COHERE_RERANKER_API_KEY` | `""` | **Required** when `RERANKER_PROVIDER=cohere` |
+| `COHERE_RERANK_MODEL` | `"rerank-v5.0-fast"` (provider fallback) | Cohere rerank model |
+| `COHERE_RERANK_TIMEOUT` | `10` (provider min 10s) | Cohere HTTP timeout in seconds |
+| `PRIVATE_KEY` | `""` | **Required** base64-encoded 64-byte Ed25519 private key for internal JWTs |
+| `PUBLIC_KEY`, `JWT_SECRET`, `JWT_EXPIRATION_HOURS`, `ISSUER`, `ACCESS_TOKEN_TTL`, `REFRESH_TOKEN_TTL`, `TOKEN_PREFIX` | `""` / `0` | Loaded into `models.AuthConfig` (`ISSUER` used in internal JWT; `OpaqueTokenService` uses `consts` TTLs `24h`/`7d`) |
+| `DB_CREDENTIALS_ACTIVE_KEY_VERSION`, `DB_CREDENTIALS_ENCRYPTION_KEYS` | `""` | Both required together to enable AES-GCM encryption for database sources (JSON map of version -> base64 32-byte key) |
+| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USERNAME`, `SMTP_PASSWORD`, `SMTP_FROM` | `""` / `0` | **All 5 required** by worker (`NewEmailService` panics if any is empty) |
+| `FRONTEND_URL`, `PRIVACY_URL`, `TERM_URL`, `SUPPORT_URL` | `""` | Used in invitation email HTML templates |
+| `OTEL_ENDPOINT` | `""` | OTLP/gRPC endpoint (e.g. `http://localhost:4317` for API; `localhost:4317` for worker) |
+| `SENTRY_DSN` | `""` | Enables Sentry in API and worker when non-empty |
+| `GRAFANA_ADMIN_PASSWORD`, `DATADOG_API_KEY` | `""` | Loaded into `models.ObservabilityConfig` (unused in runtime code) |
+| `GOOGLE_OAUTH_CLIENTID`, `GOOGLE_OAUTH_CLIENT_SECRET`, `GOOGLE_CALLBACK_API`, `GOOGLE_USERINFO_API` | `""` | Loaded into `models.GoogleOAuthConfig` (unused in runtime code) |
 
 ---
 
@@ -423,59 +371,170 @@ docker compose -f deployments/docker-compose.yaml up --build
 
 ```text
 retrievion/
+├── .github/workflows/ci.yaml
 ├── cmd/
-│   ├── api/
-│   ├── worker/
-│   ├── eval/
-│   └── eval-setup/
-├── deployments/docker-compose.yaml
-├── docs/architecture.md
+│   ├── api/                 # API server entrypoint + Wire DI
+│   ├── eval/                # Offline evaluation CLI
+│   ├── eval-setup/          # Idempotent eval tenant/user + fixture seeder
+│   ├── migrate/             # Empty directory
+│   └── worker/              # Background worker entrypoint (6 loops) + Wire DI
+├── deployments/
+│   └── docker-compose.yaml
 ├── internal/
-│   ├── auth/  chat/  citation/  config/  conversation/
-│   ├── document/  embedding/  evaluation/  filetype/
-│   ├── ingestion/  llm/  middleware/  notifications/
-│   ├── prompt/  retrieval/  storage/  tenants/  tokenizer/
-├── migrations/
-├── models/
+│   ├── auth/                # Registration, login, tenant selection, opaque tokens, service clients
+│   ├── chat/                # RAG chat, SSE streaming, token-bounded context, message persistence
+│   ├── citation/            # [1], [2] citation resolver
+│   ├── config/              # Viper config loader & defaults
+│   ├── connectors/
+│   │   ├── database/        # PostgreSQL external connector, TLS/SSRF dialer, keyset reader
+│   │   └── web/             # Safe HTTP fetcher, SSRF dialer, HTML extractor, JSON snapshot
+│   ├── consts/              # Centralized constants, limits, TTLs, RabbitMQ names
+│   ├── conversation/        # Conversation CRUD scoped by user_id + tenant_id
+│   ├── credentials/         # AES-GCM key-versioned encryptor
+│   ├── document/            # Document upload/list/get/delete + ingestion_outbox publisher
+│   ├── embedding/           # Gemini batch embedding client & retry service
+│   ├── enums/               # UserRole enum
+│   ├── errs/                # Domain sentinels, SQL error mapper, HTTPStatus / HandlerError
+│   ├── evaluation/          # Retrieval ranking metrics, LLM judge, runner
+│   ├── filetype/            # Magic-byte PDF / DOCX content detection
+│   ├── http/                # Gin route registration (handler.go)
+│   ├── ingestion/           # RabbitMQ consumer, pipeline, PDF/DOCX/snapshot/DB parsers, chunker, recovery worker
+│   ├── jwtclaims/           # Internal JWT claims struct
+│   ├── llm/                 # Gemini HTTP client, rate limiter, retries, pricing, telemetry (unwired)
+│   ├── middleware/          # Phantom token, RequireUserToken, deadlines, logging, tracing, sentry, rbac
+│   ├── notifications/       # SMTP email sender, invitation worker, delivery log repository
+│   ├── prompt/              # System prompt, RAG prompt builder, unused RewriteQueryBuilder
+│   ├── response/            # JSON response & pagination envelopes
+│   ├── retrieval/           # Vector & FTS repositories, RRF fusion, Cohere/Noop reranker
+│   ├── sources/             # Web & database source API, ingester, sync worker
+│   ├── storage/             # Postgres InitDB/RunMigrations, Redis stores, RabbitMQ topology/retry
+│   ├── tenants/             # Invitations, accept/resend, outbox relay
+│   └── tokenizer/           # Gemini local tokenizer with char/4 fallback
+├── migrations/              # 001..021 SQL migrations (.up.sql / .down.sql)
+├── models/                  # Domain models, DTOs, Config structs
 ├── pkg/
-├── utils/
+│   ├── logger/              # Context-aware log/slog helper (used by cmd/eval & internal/evaluation)
+│   ├── metrics/             # Prometheus metric definitions
+│   ├── objectstorage/       # Backblaze B2 S3 storage client & presigning
+│   └── tracing/             # OpenTelemetry OTLP/gRPC initialization & span helpers
+├── utils/                   # Claim extractors, UUID parsing, SHA-256 token hashing
 ├── Dockerfile
+├── Makefile
+├── env.example
+├── go.mod
 └── README.md
 ```
 
-Tests live next to the code as `*_test.go` files.
+---
+
+## API Overview
+
+All routes registered in `internal/http/handler.go`:
+
+| Method | Path | Middleware | Purpose |
+| --- | --- | --- | --- |
+| `GET` | `/healthz` | Global (`Recovery`, `Logging`, `Sentry` if DSN set, `CORS`, `RequestTracing`) | Health check (`{"status":"ok"}`) |
+| `GET` | `/metrics` | Global | Prometheus metrics endpoint |
+| `GET` | `/debug/sentry` | Global | Panics to test Sentry integration (unauthenticated) |
+| `GET` | `/debug/handler-error` | Global | Triggers `errs.HandlerError` to test Sentry capture (unauthenticated) |
+| `POST` | `/auth/register` | Global | Register user and create personal workspace (`owner`) |
+| `POST` | `/auth/login` | Global | Authenticate; returns tokens (1 tenant) or `sel_` challenge (>1 tenants) |
+| `POST` | `/auth/select-tenant` | Global | Exchange `sel_` challenge + `tenant_id` for token pair |
+| `POST` | `/auth/refresh` | Global | Rotate refresh token (`rtok_`) with replay detection |
+| `POST` | `/auth/logout` | `ExchangeOpaqueForJWTWithoutTenant`, `RequireUserToken` | Revoke all tokens for authenticated user |
+| `POST` | `/auth/service/token` | Global | Issue 30m `stok_` service token from `client_id` + `client_secret` |
+| `POST` | `/api/v1/documents` | `ExchangeOpaqueForJWT`, `RequireUserToken`, `WithDeadlines(2m, 2m)` | Upload PDF/DOCX (`document` form field, max 50 MiB) |
+| `GET` | `/api/v1/documents` | `ExchangeOpaqueForJWT`, `RequireUserToken` | List tenant documents |
+| `GET` | `/api/v1/documents/:id` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Get document metadata + version |
+| `DELETE` | `/api/v1/documents/:id` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Soft-delete document |
+| `POST` | `/api/v1/chat/conversations` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Create conversation |
+| `GET` | `/api/v1/chat/conversations/:id` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Get conversation |
+| `POST` | `/api/v1/chat/conversations/messages` | `ExchangeOpaqueForJWT`, `RequireUserToken`, `WithDeadlines(0, 130s)` | Synchronous RAG chat |
+| `POST` | `/api/v1/chat/conversations/:id/stream` | `ExchangeOpaqueForJWT`, `RequireUserToken`, `WithDeadlines(0, 130s)` | Streaming RAG chat (SSE) |
+| `POST` | `/api/v1/tenants/invitations` | `ExchangeOpaqueForJWT`, `RequireUserToken` (owner check in service) | Invite users (`admin`/`member`/`viewer`) |
+| `POST` | `/api/v1/tenants/invitations/resend` | `ExchangeOpaqueForJWT`, `RequireUserToken` (owner check in service) | Resend pending invitations |
+| `POST` | `/api/v1/tenants/invitations/accept` | `ExchangeOpaqueForJWTWithoutTenant`, `RequireUserToken` | Accept invitation using raw token |
+| `POST` | `/api/v1/sources/web` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Create web source and queue initial sync |
+| `POST` | `/api/v1/sources/database` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Create PostgreSQL source and queue initial sync |
+| `GET` | `/api/v1/sources` | `ExchangeOpaqueForJWT`, `RequireUserToken` | List tenant data sources (paginated) |
+| `GET` | `/api/v1/sources/:id` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Get data source |
+| `DELETE` | `/api/v1/sources/:id` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Soft-delete data source and its synced documents |
+| `POST` | `/api/v1/sources/:id/sync` | `ExchangeOpaqueForJWT`, `RequireUserToken` | Enqueue manual sync run |
+| `GET` | `/api/v1/sources/:id/runs` | `ExchangeOpaqueForJWT`, `RequireUserToken` | List sync runs for source (paginated) |
 
 ---
 
-## Engineering Decisions
+## Observability
 
-**PostgreSQL + pgvector.** Metadata, chunks, embeddings, conversations, and citations live in one transactional system, which avoids running a separate vector database.
+### What is wired
 
-**Hybrid retrieval.** Semantic search handles conceptual similarity; keyword search handles exact terms, names, and identifiers. RRF combines the two rankings simply.
+* **OpenTelemetry tracing (`pkg/tracing/tracing.go`):**
+  * Initialized at startup in both `cmd/api/main.go` (`retrievion-api`) and `cmd/worker/main.go` (`retrievion-worker`) when `OTEL_ENDPOINT` is non-empty, exporting via OTLP/gRPC and flushing on shutdown. (`cmd/api` strips `http://`/`https://` from `OTEL_ENDPOINT`; `cmd/worker` passes `OTEL_ENDPOINT` as-is.)
+  * Spans created for HTTP requests (`middleware.RequestTracing`), embedding HTTP calls (`otelhttp.NewTransport` in `internal/embedding/gemini.go`), LLM calls (`llm.generate`, `llm.stream`, `llm.generate_structured` in `internal/llm/client.go`), ingestion stages (`ingestion.process`, `ingestion.download`, `ingestion.parse`, `ingestion.chunk`, `ingestion.embed`, `ingestion.store_chunks`, `ingestion.activate_version` in `internal/ingestion/pipeline.go`), and source sync (`sources.sync`, `sources.sync_one`, `sources.fetch`, `sources.ingest_snapshot` in `internal/sources/worker.go`).
+* **Sentry (`internal/middleware/sentry.go`, `internal/errs/handlers.go`):**
+  * Initialized at startup in both `cmd/api/main.go` and `cmd/worker/main.go` when `SENTRY_DSN` is non-empty, and flushed (`2s`) on shutdown.
+  * API attaches `sentrygin` middleware and `errs.HandlerError` reports `>= 500` errors to Sentry. Worker reports startup/exit errors via `sentry.CaptureException`.
+* **Prometheus `/metrics` (`internal/http/handler.go`, `pkg/metrics/metrics.go`):**
+  * `GET /metrics` is mounted on the API server via `promhttp.Handler()`.
+  * `evaluation_pass_rate` and `groundedness_score` gauges are updated by `internal/evaluation/runner.go` when `cmd/eval` runs.
+* **Logging (`internal/middleware/logging.go`, `pkg/logger/logger.go`):**
+  * API and worker use `zap`; `cmd/eval` uses `log/slog` via `pkg/logger`.
 
-**Asynchronous ingestion.** Parsing and embedding are expensive, so they run behind RabbitMQ and keep upload requests short.
+### What is not wired
 
-**Outboxes for ingestion and invitations.** Publishing to a broker inside a request can fail after the database commit. Writing the job to an outbox table in the same transaction, then relaying it, prevents lost jobs.
-
-**Asynchronous invitation emails.** Sending email inside the request took 3 to 12 seconds. The invitation is committed first, the API returns `202 Accepted`, and the worker handles delivery with retries.
-
-**Hashed invitation tokens.** The token is a bearer credential, so only its SHA-256 digest is stored.
-
-**Opaque tokens.** Clients never handle the internal JWT. Redis allows revocation and introspection while the application still uses short-lived signed JWTs internally.
-
----
-
-## Current Limitations
-
-**Not implemented:**
-
-* Automated CI/CD evaluation gating.
-* Kubernetes deployment manifests.
-
-
+* **Runtime LLM and retrieval metrics (`pkg/metrics/metrics.go`, `internal/llm/telemetry.go`):** `llm.Record` (which updates `llm_requests_total`, `llm_errors_total`, `llm_tokens_input_total`, `llm_tokens_output_total`, `llm_cost_usd_total`, `llm_latency_seconds`, `llm_ttft_seconds` and writes to `llm_runs`) has no callers in the codebase. `retrieval_latency_seconds`, `retrieval_hit_rate`, `agent_tool_failure_total`, and `agent_runs_total` are also never recorded.
+* **Retrieval spans:** `internal/retrieval/service.go` does not create spans (`tracing.RecordRetrievalSpanAttributes` in `pkg/tracing/tracing.go` is unused).
+* **Evaluation metrics on API:** `evaluation_pass_rate` and `groundedness_score` are set inside the short-lived `cmd/eval` CLI process, not served from the API's `/metrics` endpoint.
+* **Datadog / Grafana config:** `DATADOG_API_KEY` and `GRAFANA_ADMIN_PASSWORD` in `models.ObservabilityConfig` are unused, and Compose does not define Prometheus or Grafana containers.
 
 ---
 
-## License
+## Testing and CI
 
-See the repository license for usage and distribution terms.
+* **CI (`.github/workflows/ci.yaml`):** Runs on pushes and pull requests to `master`: `gofmt -l .`, `go vet ./...`, `go test -v ./...`, and `go mod tidy -diff`.
+* **Unit tests:** Present in `internal/auth`, `internal/connectors/database`, `internal/credentials`, `internal/document`, `internal/errs`, `internal/evaluation`, `internal/ingestion`, `internal/llm`, `internal/middleware`, `internal/storage`, and `internal/tenants` (using fakes, `go-sqlmock`, and `miniredis/v2`).
+* **Database / RabbitMQ integration tests:**
+  * `internal/connectors/database/metadata_integration_test.go` and `read_integration_test.go` run against PostgreSQL when `TEST_DATABASE_URL` is set (skipped otherwise).
+  * `internal/ingestion/recovery_postgres_test.go` and `store_chunks_postgres_test.go` run against PostgreSQL when `RETRIEVION_TEST_DATABASE_URL` is set (skipped otherwise).
+  * `internal/document/outbox_routing_integration_test.go` and `internal/storage/queue_retry_integration_test.go` (`//go:build integration`) run against RabbitMQ when `RABBITMQ_URL` is set.
+
+---
+
+## Current Status and Known Issues
+
+Confirmed open issues in the codebase:
+
+* **Gemini provider errors map to HTTP `500` in chat:** `llm.Client` (`internal/llm/client.go:251-298`) and `embedding.GeminiProvider` (`internal/embedding/gemini.go:158-193`) return `*ProviderError` values that do not wrap `errs.ErrLLM*`/`errs.ErrEmbedding*`, and `errs.HTTPStatus` (`internal/errs/handlers.go:15-207`) does not unwrap `*ProviderError`. Gemini 429/4xx/5xx responses therefore surface as `500 Internal Server Error` on `POST /api/v1/chat/conversations/messages` (only local `waitForRequestSlot` timeouts return `errs.ErrLLMRateLimited` / `429`).
+* **Database connector `ReadTable` batch size check rejects valid sizes:** `PostgresConnector.ReadTable` (`internal/connectors/database/read.go:28`) checks `batchSize > minReadBatchSize || batchSize > maxReadBatchSize` (`minReadBatchSize = 1`), causing `sources.Worker` (`databaseReadBatchSize = 100` in `internal/sources/worker.go:288`) to fail when syncing database sources.
+* **Unauthenticated debug endpoints registered on root router:** `GET /debug/sentry` (panics) and `GET /debug/handler-error` are registered without auth or environment guards (`internal/http/handler.go:49-54`).
+* **Unmapped error sentinels in `HTTPStatus`:** `ErrSourceValidation` (`internal/errs/sources.go:8`), `ErrDocumentCorrupt` (`internal/errs/document.go:21`), `ErrInvalidURL` / `ErrBlockedAddress` (`internal/errs/connectors.go:6,11`), and `internal/errs/credentials.go` sentinels fall through to `500` in `errs.HTTPStatus` (`internal/errs/handlers.go:204-206`).
+* **No conversation history in chat prompts and unused query rewriter:** `chat.Repository.GetMessages` is implemented (`internal/chat/repository.go:146`) and `prompt.Builder.RewriteQueryBuilder` is implemented (`internal/prompt/builder.go:71`), but `chat.Service.respond` (`internal/chat/service.go:94-176`) calls neither; multi-turn conversations have no message history beyond `conversation.Summary`, which is never populated automatically.
+* **Keyword search omits document name and parent-chunk filtering:** `KeywordRepository.Search` (`internal/retrieval/repository.go:102-133`) does not select `d.name` or filter `dc.embedding IS NOT NULL`, and `citation.Service.Resolve` (`internal/citation/service.go:68-73`) leaves `Citation.DocumentName` empty.
+* **`StreamChat` ignores `:id` path parameter and differs on done event name:** `POST /api/v1/chat/conversations/:id/stream` (`internal/chat/handler.go:176-198`) reads `conversationId` from the JSON body rather than `:id`; `consts.StreamEventDone` (`"done"`, `internal/consts/consts.go:203`) differs from the emitted SSE event `"message_complete"` (`internal/chat/handler.go:273`).
+* **Document deduplication and version retrieval gaps:** `document.Repository.FindBySHA256` (`internal/document/repository.go:56-64`) does not filter `d.deleted_at IS NULL`, blocking re-upload of soft-deleted files; `FindDocument` (`internal/document/repository.go:248-276`) uses `LIMIT 1` without `ORDER BY`.
+* **Outbox relay holds DB lock across RabbitMQ network I/O:** `tenants.OutboxRelay.drain` (`internal/tenants/relay.go:52-81`) keeps the `FOR UPDATE SKIP LOCKED` transaction open while calling `PublishInvitation`.
+* **Service tokens grouped under `uuid.Nil` in Redis:** `RedisClient.SaveToken` (`internal/storage/token_store.go:32-34`) adds `stok_` tokens (where `UserID == uuid.Nil`) to `user:00000000-0000-0000-0000-000000000000:tokens`.
+* **Unclosed Redis/RabbitMQ clients on shutdown:** Wire cleanup closures in `cmd/api/wire_gen.go:111-112` and `cmd/worker/wire_gen.go:86-87` are empty no-ops.
+* **Out-of-the-box config & minor bugs:**
+  * `env.example:93` sets `RERANKER_PROVIDER=cohere` with an empty `COHERE_RERANKER_API_KEY`, failing startup unless changed.
+  * `notifications.NewEmailService` (`internal/notifications/email.go:22-37`) panics if any `SMTP_*` env var is missing.
+  * `tenants.TenantService.ResendInvitations` (`internal/tenants/service.go:246-253`) omits `Role` in `InvitationEmailMessage`, and `InvitationWorker.send` (`internal/notifications/invitation_worker.go:106`) passes `m.Email` as `Name`.
+  * `PhantomTokenMiddleware.generateInternalJWT` (`internal/middleware/phantom_middleware.go:130`) formats `uuid.UUID` with `%d`.
+  * `llm/service.go:80` contains a stray `fmt.Println` on successful generation.
+  * `models.GoogleOAuthConfig` (`models/config.go:117`) expects `GOOGLE_CALLBACK_API` while `env.example:62` has `GOOGLE_CALL_BACK_API`.
+  * `retrieval/service.go:7` logs reranker fallback warnings with `github.com/bytedance/gopkg/util/logger` instead of `zap`.
+
+---
+
+## Roadmap
+
+Based on current gaps in the repository:
+
+1. Fix `PostgresConnector.ReadTable` batch size comparison (`internal/connectors/database/read.go:28`) and add unit/integration coverage for database source syncing.
+2. Map `*llm.ProviderError` and `*embedding.ProviderError` (plus remaining `errs` sentinels) in `errs.HTTPStatus` so provider rate limits/outages return `429`/`502`/`503`/`504` instead of `500`.
+3. Wire `llm.Record` and `pkg/metrics` histograms/counters into `chat`, `llm`, and `retrieval` services, and add retrieval spans (`RecordRetrievalSpanAttributes`).
+4. Load recent conversation history via `chat.Repository.GetMessages` (and/or maintain `conversation.Summary`) in `chat.Service.respond`.
+5. Filter parent chunks (`dc.embedding IS NOT NULL`) and select `d.name` in `KeywordRepository.Search`, and populate `Citation.DocumentName` in `citation.Service.Resolve`.
+6. Gate or remove `/debug/sentry` and `/debug/handler-error` outside development, and close Redis/RabbitMQ clients in Wire cleanup hooks.
+7. Wire role-based access control (`middleware.RequireRoles`) where tenant roles (`owner`, `admin`, `member`, `viewer`) should be enforced, and register `auth.Handler.Me`, `chat.Handler.ListConversations`, and `chat.Handler.DeleteConversation` routes if needed.
+8. Add automated evaluation gating in CI.
