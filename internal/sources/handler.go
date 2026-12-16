@@ -189,3 +189,28 @@ func (h *Handler) Runs(c *gin.Context) {
 
 	response.WritePaginatedSuccessResponse(c, "sync runs fetched successfully", out, pagination)
 }
+
+func (h *Handler) CreateDatabase(c *gin.Context) {
+	user, ok := utils.GetUserClaims(c)
+	if !ok {
+		errs.HandlerError(c, errs.ErrUnauthorized)
+		return
+	}
+
+	var req models.CreateDatabaseSourceRequest
+	if err := c.ShouldBindJSON(&req); err != nil {
+		errs.HandlerError(c, errs.ErrInvalidRequest)
+		return
+	}
+
+	src, runID, err := h.service.CreateDatabaseSource(c.Request.Context(), user.TenantID, user.UserId, req)
+	if err != nil {
+		errs.HandlerError(c, err)
+		return
+	}
+
+	response.WriteSuccessResponse(c, "database source created successfully", gin.H{
+		"source":      src,
+		"sync_run_id": runID,
+	})
+}

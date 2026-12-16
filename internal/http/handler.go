@@ -96,6 +96,8 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	sourceRoutes := api.Group("/sources")
 	{
 		sourceRoutes.POST("/web", h.sourcesHandler.CreateWeb)
+		sourceRoutes.POST("/database", h.sourcesHandler.CreateDatabase)
+
 		sourceRoutes.GET("", h.sourcesHandler.List)
 		sourceRoutes.GET("/:id", h.sourcesHandler.Get)
 		sourceRoutes.DELETE("/:id", h.sourcesHandler.Remove)

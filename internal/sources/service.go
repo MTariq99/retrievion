@@ -10,6 +10,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/mtariq99/retrievion/internal/connectors/database"
 	"github.com/mtariq99/retrievion/internal/connectors/web"
 	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/credentials"
@@ -167,6 +168,149 @@ func (s *Service) authorizeTenant(ctx context.Context, userID, tenantID uuid.UUI
 
 	if membership == nil || membership.TenantID != tenantID || membership.UserID != userID {
 		return errs.ErrUnauthorized
+	}
+
+	return nil
+}
+
+func (s *Service) CreateDatabaseSource(ctx context.Context, tenantID, userID uuid.UUID, req models.CreateDatabaseSourceRequest) (*models.DataSource, uuid.UUID, error) {
+	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+		return nil, uuid.Nil, err
+	}
+
+	name := strings.TrimSpace(req.Name)
+	if name == "" || len([]rune(name)) > consts.MaxNameLen {
+		return nil, uuid.Nil, fmt.Errorf("%w: name must be 1-%d characters", errs.ErrValidation, consts.MaxNameLen)
+	}
+
+	if req.SyncIntervalSeconds != nil && *req.SyncIntervalSeconds < consts.MinSyncInterval {
+		return nil, uuid.Nil, fmt.Errorf("%w: sync_interval_seconds must be at least %d", errs.ErrValidation, consts.MinSyncInterval)
+	}
+
+	if strings.TrimSpace(req.Credentials.Username) == "" ||
+		req.Credentials.Password == "" {
+		return nil, uuid.Nil, fmt.Errorf("%w: database username and password are required", errs.ErrValidation)
+	}
+
+	if len(req.Tables) == 0 {
+		return nil, uuid.Nil, fmt.Errorf("%w: at least one table must be configured", errs.ErrValidation)
+	}
+
+	config := models.DatabaseSourceConfig{
+		Engine:   "postgres",
+		Host:     req.Host,
+		Port:     req.Port,
+		Database: req.Database,
+		SSLMode:  req.SSLMode,
+		Tables:   req.Tables,
+	}
+
+	if config.SSLMode == "" {
+		config.SSLMode = "verify-full"
+	}
+
+	if err := database.ValidatePostgresConfig(config); err != nil {
+		return nil, uuid.Nil, fmt.Errorf("%w: %v", errs.ErrValidation, err)
+	}
+
+	if err := validateDatabaseTables(config.Tables); err != nil {
+		return nil, uuid.Nil, fmt.Errorf("%w: %v", errs.ErrValidation, err)
+	}
+
+	if s.encryptor == nil {
+		return nil, uuid.Nil, errors.New("database credentials encryptor is not configured")
+	}
+
+	configJSON, err := json.Marshal(config)
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("marshal database configuration: %w", err)
+	}
+
+	credentialsJSON, err := json.Marshal(req.Credentials)
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("marshal database credentials: %w", err)
+	}
+
+	ciphertext, keyVersion, err := s.encryptor.Encrypt(credentialsJSON)
+
+	clear(credentialsJSON)
+
+	if err != nil {
+		return nil, uuid.Nil, fmt.Errorf("encrypt database credentials: %w", err)
+	}
+
+	src := &models.DataSource{
+		ID:                  uuid.New(),
+		TenantID:            tenantID,
+		Type:                consts.SourceTypeDatabase,
+		Name:                name,
+		Config:              configJSON,
+		SyncIntervalSeconds: req.SyncIntervalSeconds,
+		CreatedBy:           userID,
+	}
+
+	runID, err := s.sourceMutator.CreateDatabaseSourceWithCredentials(ctx, src, ciphertext, keyVersion)
+	if err != nil {
+		return nil, uuid.Nil, err
+	}
+
+	savedSource, err := s.sourceReader.GetSource(ctx, tenantID, src.ID)
+	if err != nil {
+		return nil, runID, fmt.Errorf("database source was created but could not be retrieved: %w", err)
+	}
+
+	return savedSource, runID, nil
+}
+
+func validateDatabaseTables(tables []models.DatabaseTableConfig) error {
+	seenTables := make(map[string]struct{}, len(tables))
+
+	for _, table := range tables {
+		if strings.TrimSpace(table.Schema) == "" || strings.TrimSpace(table.Table) == "" || strings.TrimSpace(table.Schema) != table.Schema || strings.TrimSpace(table.Table) != table.Table {
+			return fmt.Errorf("invalid schema or table name")
+		}
+
+		tableKey := table.Schema + "." + table.Table
+		if _, exists := seenTables[tableKey]; exists {
+			return fmt.Errorf("duplicate table configuration: %s", tableKey)
+		}
+		seenTables[tableKey] = struct{}{}
+
+		if len(table.SelectedColumns) == 0 {
+			return fmt.Errorf("%s: selected_columns cannot be empty", tableKey)
+		}
+
+		if len(table.PrimaryKey) == 0 {
+			return fmt.Errorf("%s: primary_key cannot be empty", tableKey)
+		}
+
+		selected := make(map[string]struct{}, len(table.SelectedColumns))
+
+		for _, col := range table.SelectedColumns {
+			if strings.TrimSpace(col) == "" || strings.TrimSpace(col) != col {
+				return fmt.Errorf("%s: invalid selected column", tableKey)
+			}
+			if _, exists := selected[col]; exists {
+				return fmt.Errorf("%s: duplicate selected column %q", tableKey, col)
+			}
+			selected[col] = struct{}{}
+		}
+
+		seenPK := make(map[string]struct{}, len(table.PrimaryKey))
+
+		for _, pk := range table.PrimaryKey {
+			if strings.TrimSpace(pk) == "" || strings.TrimSpace(pk) != pk {
+				return fmt.Errorf("%s: invalid primary key column", tableKey)
+			}
+			if _, exists := seenPK[pk]; exists {
+				return fmt.Errorf("%s: duplicate primary key column %q", tableKey, pk)
+			}
+			seenPK[pk] = struct{}{}
+
+			if _, exists := selected[pk]; !exists {
+				return fmt.Errorf("%s: primary key column %q must be included in selected_columns", tableKey, pk)
+			}
+		}
 	}
 
 	return nil
