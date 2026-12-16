@@ -103,3 +103,22 @@ func RepositoryError(err error) error {
 	// errors.Is/errors.As to continue working.
 	return fmt.Errorf("repository operation failed: %w", err)
 }
+
+// IsUniqueViolation reports whether err is a PostgreSQL unique violation (23505).
+func IsUniqueViolation(err error) bool {
+	code, ok := sqlState(err)
+	return ok && code == "23505"
+}
+
+// ConstraintName returns the violated constraint/index name, or "" if unknown.
+func ConstraintName(err error) string {
+	var pqErr *pq.Error
+	if errors.As(err, &pqErr) {
+		return pqErr.Constraint
+	}
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) {
+		return pgErr.ConstraintName
+	}
+	return ""
+}

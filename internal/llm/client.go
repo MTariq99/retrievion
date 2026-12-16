@@ -11,22 +11,26 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/mtariq99/retrievion/internal/consts"
+	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/internal/storage"
 	"github.com/mtariq99/retrievion/models"
+	"github.com/mtariq99/retrievion/pkg/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"golang.org/x/time/rate"
 )
 
 type Client struct {
-	apiKey      string
-	httpClient  *http.Client
-	GenerateURL string
-	StreamURL   string
-	redisClient *storage.RedisClient
-	requestMu   sync.Mutex
-	lastRequest time.Time
+	apiKey        string
+	httpClient    *http.Client
+	GenerateURL   string
+	StreamURL     string
+	redisClient   *storage.RedisClient
+	limiter       *rate.Limiter
+	model         string
+	thinkingLevel string
 }
 
 func NewClient(cfg *models.Config, redisC *storage.RedisClient) (*Client, error) {
@@ -44,12 +48,24 @@ func NewClient(cfg *models.Config, redisC *storage.RedisClient) (*Client, error)
 	}
 
 	return &Client{
-		apiKey:      key,
-		httpClient:  &http.Client{Timeout: 60 * time.Second},
-		GenerateURL: gurl,
-		StreamURL:   streamURL,
-		redisClient: redisC,
+		apiKey:        key,
+		httpClient:    &http.Client{Timeout: 60 * time.Second},
+		GenerateURL:   gurl,
+		StreamURL:     streamURL,
+		redisClient:   redisC,
+		limiter:       newLimiter(cfg.LLM.RequestsPerMinute, cfg.LLM.RequestBurst),
+		model:         cfg.LLM.Model,
+		thinkingLevel: cfg.LLM.ThinkingLevel,
 	}, nil
+}
+
+// thinkingConfig returns nil when no level is configured, so the field is omitted
+// and the model default applies (MINIMAL for gemini-3.5-flash-lite).
+func (c *Client) thinkingConfig() *geminiThinkingConfig {
+	if c.thinkingLevel == "" {
+		return nil
+	}
+	return &geminiThinkingConfig{ThinkingLevel: strings.ToUpper(c.thinkingLevel)}
 }
 
 func (c *Client) Generate(ctx context.Context, req models.GenerateRequest) (models.GenerateResponse, error) {
@@ -67,7 +83,15 @@ func (c *Client) Generate(ctx context.Context, req models.GenerateRequest) (mode
 	}, nil
 }
 
-func (c *Client) doGenerate(ctx context.Context, prompt string, maxTokens int, temperature float64) (*geminiResult, error) {
+func (c *Client) doGenerate(ctx context.Context, prompt string, maxTokens int, temperature float64) (result *geminiResult, retErr error) {
+	ctx, span := tracing.StartSpan(ctx, "llm.generate", attribute.String("llm.provider", "gemini"), attribute.String("llm.model", c.model))
+	defer func() {
+		if retErr != nil {
+			tracing.RecordSpanFailure(span, retErr, "LLM generation failed")
+		}
+		span.End()
+	}()
+
 	reqBody := geminiRequest{
 		Contents: []geminiContent{
 			{Parts: []geminiPart{{Text: prompt}}},
@@ -75,7 +99,7 @@ func (c *Client) doGenerate(ctx context.Context, prompt string, maxTokens int, t
 		GenerationConfig: geminiGenerationConfig{
 			MaxOutputTokens: maxTokens,
 			Temperature:     temperature,
-			ThinkingConfig:  &geminiThinkingConfig{ThinkingBudget: 0},
+			ThinkingConfig:  c.thinkingConfig(),
 		},
 	}
 
@@ -84,12 +108,12 @@ func (c *Client) doGenerate(ctx context.Context, prompt string, maxTokens int, t
 		return nil, fmt.Errorf("gemini: marshal request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s?key=%s", c.GenerateURL, c.apiKey)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.GenerateURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return nil, fmt.Errorf("gemini: create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-goog-api-key", c.apiKey)
 
 	if err := c.waitForRequestSlot(ctx); err != nil {
 		return nil, fmt.Errorf("gemini: wait for request slot: %w", err)
@@ -102,26 +126,7 @@ func (c *Client) doGenerate(ctx context.Context, prompt string, maxTokens int, t
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, readErr := io.ReadAll(resp.Body)
-		if readErr != nil {
-			return nil, fmt.Errorf("gemini: read error response (HTTP %d): %w", resp.StatusCode, readErr)
-		}
-
-		var providerResponse struct {
-			Error struct {
-				Status  string `json:"status"`
-				Message string `json:"message"`
-			} `json:"error"`
-		}
-
-		_ = json.Unmarshal(body, &providerResponse)
-
-		return nil, &ProviderError{
-			StatusCode: resp.StatusCode,
-			Status:     providerResponse.Error.Status,
-			Message:    providerResponse.Error.Message,
-			Body:       string(body),
-		}
+		return nil, providerErrorFromResponse(resp)
 	}
 
 	var gemResp geminiResponse
@@ -141,7 +146,17 @@ func (c *Client) doGenerate(ctx context.Context, prompt string, maxTokens int, t
 	}, nil
 }
 
-func (c *Client) Stream(ctx context.Context, req models.GenerateRequest, callback func(models.StreamEvent) error) error {
+func (c *Client) Stream(ctx context.Context, req models.GenerateRequest, callback func(models.StreamEvent) error) (retErr error) {
+	ctx, span := tracing.StartSpan(ctx, "llm.stream",
+		attribute.String("llm.provider", "gemini"),
+		attribute.String("llm.model", c.model))
+	defer func() {
+		if retErr != nil {
+			tracing.RecordSpanFailure(span, retErr, "LLM streaming failed")
+		}
+		span.End()
+	}()
+
 	reqBody := geminiRequest{
 		Contents: []geminiContent{
 			{Parts: []geminiPart{{Text: req.Prompt}}},
@@ -149,7 +164,7 @@ func (c *Client) Stream(ctx context.Context, req models.GenerateRequest, callbac
 		GenerationConfig: geminiGenerationConfig{
 			MaxOutputTokens: req.MaxTokens,
 			Temperature:     req.Temperature,
-			ThinkingConfig:  &geminiThinkingConfig{ThinkingBudget: 0},
+			ThinkingConfig:  c.thinkingConfig(),
 		},
 	}
 
@@ -158,13 +173,15 @@ func (c *Client) Stream(ctx context.Context, req models.GenerateRequest, callbac
 		return fmt.Errorf("gemini: marshal request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s?alt=sse&key=%s", c.StreamURL, c.apiKey)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	// The API key goes in a header, not the URL: a failed request's error text
+	// includes the URL, which would leak the key into logs and Sentry.
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.StreamURL+"?alt=sse", bytes.NewReader(bodyBytes))
 	if err != nil {
 		return fmt.Errorf("gemini: create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("Accept", "text/event-stream")
+	httpReq.Header.Set("x-goog-api-key", c.apiKey)
 
 	if err := c.waitForRequestSlot(ctx); err != nil {
 		return fmt.Errorf("gemini: wait for request slot: %w", err)
@@ -280,17 +297,27 @@ func (e *ProviderError) Retryable() bool {
 		e.StatusCode >= 500
 }
 
-func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema map[string]interface{}) (string, error) {
+func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema map[string]interface{}) (result string, retErr error) {
+	ctx, span := tracing.StartSpan(ctx, "llm.generate_structured",
+		attribute.String("llm.provider", "gemini"),
+		attribute.String("llm.model", c.model))
+	defer func() {
+		if retErr != nil {
+			tracing.RecordSpanFailure(span, retErr, "structured LLM generation failed")
+		}
+		span.End()
+	}()
+
 	reqBody := geminiRequest{
 		Contents: []geminiContent{
 			{Parts: []geminiPart{{Text: prompt}}},
 		},
 		GenerationConfig: geminiGenerationConfig{
 			MaxOutputTokens:  2048,
-			Temperature:      0.0, // judgment task — consistency over creativity
+			Temperature:      0.0, // judgment task: consistency over creativity
 			ResponseMimeType: "application/json",
 			ResponseSchema:   schema,
-			ThinkingConfig:   &geminiThinkingConfig{ThinkingBudget: 0},
+			ThinkingConfig:   c.thinkingConfig(),
 		},
 	}
 
@@ -299,12 +326,14 @@ func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema m
 		return "", fmt.Errorf("gemini: marshal request: %w", err)
 	}
 
-	url := fmt.Sprintf("%s?key=%s", c.GenerateURL, c.apiKey)
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(bodyBytes))
+	// Non-streaming endpoint with header auth (was: stream URL and no key).
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.GenerateURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return "", fmt.Errorf("gemini: create request: %w", err)
 	}
 	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("x-goog-api-key", c.apiKey)
+
 	if err := c.waitForRequestSlot(ctx); err != nil {
 		return "", fmt.Errorf("gemini: wait for request slot: %w", err)
 	}
@@ -331,31 +360,32 @@ func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema m
 	return gemResp.Candidates[0].Content.Parts[0].Text, nil
 }
 
-const geminiMinRequestInterval = 13 * time.Second
-
 var retryAfterPattern = regexp.MustCompile(
 	`(?i)retry in\s+([0-9]+(?:\.[0-9]+)?)\s*(ns|us|µs|ms|s|m|h)`,
 )
 
-func (c *Client) waitForRequestSlot(ctx context.Context) error {
-	c.requestMu.Lock()
-	defer c.requestMu.Unlock()
+const maxQueueWait = 30 * time.Second
 
-	if !c.lastRequest.IsZero() {
-		wait := time.Until(c.lastRequest.Add(geminiMinRequestInterval))
-		if wait > 0 {
-			timer := time.NewTimer(wait)
-			defer timer.Stop()
-
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-timer.C:
-			}
-		}
+func newLimiter(rpm, burst int) *rate.Limiter {
+	if rpm <= 0 {
+		rpm = 5
 	}
+	if burst <= 0 {
+		burst = 1
+	}
+	return rate.NewLimiter(rate.Limit(float64(rpm)/60.0), burst)
+}
 
-	c.lastRequest = time.Now()
+func (c *Client) waitForRequestSlot(ctx context.Context) error {
+	wctx, cancel := context.WithTimeout(ctx, maxQueueWait)
+	defer cancel()
+
+	if err := c.limiter.Wait(wctx); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr // the caller itself was cancelled or timed out
+		}
+		return fmt.Errorf("%w: waited too long for an LLM request slot", errs.ErrLLMRateLimited)
+	}
 	return nil
 }
 

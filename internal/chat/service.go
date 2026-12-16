@@ -58,24 +58,54 @@ func NewService(repo *Repository, conversationService *conversation.Service, ret
 	}
 }
 
+type generateFunc func(ctx context.Context, req models.GenerateRequest) (string, error)
+
 func (s *Service) Chat(ctx context.Context, userID, tenantID uuid.UUID, req *models.ChatRequest) (*models.ChatResponse, error) {
+	return s.respond(ctx, userID, tenantID, req, func(ctx context.Context, gr models.GenerateRequest) (string, error) {
+		result, err := s.llm.Generate(ctx, gr)
+		if err != nil {
+			return "", fmt.Errorf("generate answer: %w", err)
+		}
+		return result.Text, nil
+	})
+}
+
+func (s *Service) StreamChat(ctx context.Context, userID, tenantID uuid.UUID, req *models.ChatRequest, onToken func(string) error) (*models.ChatResponse, error) {
+	return s.respond(ctx, userID, tenantID, req, func(ctx context.Context, gr models.GenerateRequest) (string, error) {
+		var answer strings.Builder
+		for event := range s.llm.Stream(ctx, gr.Prompt) {
+			if event.Err != nil {
+				return "", fmt.Errorf("LLM stream: %w", event.Err)
+			}
+			if event.Content == "" {
+				continue
+			}
+			answer.WriteString(event.Content)
+			if onToken != nil {
+				if err := onToken(event.Content); err != nil {
+					return "", fmt.Errorf("send token: %w", err)
+				}
+			}
+		}
+		return answer.String(), nil
+	})
+}
+
+func (s *Service) respond(ctx context.Context, userID, tenantID uuid.UUID, req *models.ChatRequest, generate generateFunc) (*models.ChatResponse, error) {
 	if req == nil {
 		return nil, fmt.Errorf("chat request is required")
 	}
-
 	if userID == uuid.Nil {
 		return nil, fmt.Errorf("user ID is required")
 	}
-
 	if tenantID == uuid.Nil {
 		return nil, fmt.Errorf("tenant ID is required")
 	}
-
 	if req.ConversationID == uuid.Nil {
 		return nil, fmt.Errorf("conversation ID is required")
 	}
-
-	if req.Message == "" {
+	query := strings.TrimSpace(req.Message)
+	if query == "" {
 		return nil, fmt.Errorf("message is required")
 	}
 
@@ -84,184 +114,55 @@ func (s *Service) Chat(ctx context.Context, userID, tenantID uuid.UUID, req *mod
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 
-	_, err = s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleUser, req.Message)
-	if err != nil {
+	if _, err := s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleUser, req.Message); err != nil {
 		return nil, fmt.Errorf("save user message: %w", err)
 	}
-	originalQuery := strings.TrimSpace(req.Message)
-	rewriteRequest := s.prompt.RewriteQueryBuilder(originalQuery)
 
-	rewriteResponse, rewriteErr := s.llm.Generate(ctx, rewriteRequest)
-	rewrittenQuery := originalQuery
-
-	if rewriteErr != nil {
-		s.logger.Warn("query rewriting failed; using original query", zap.Error(rewriteErr))
-	} else {
-		candidate := strings.TrimSpace(rewriteResponse.Text)
-		if candidate != "" {
-			rewrittenQuery = candidate
-		}
-	}
-	embeddings, err := s.embedding.Embed(ctx, []string{rewrittenQuery})
+	embeddings, err := s.embedding.Embed(ctx, []string{query})
 	if err != nil {
 		return nil, fmt.Errorf("embed query: %w", err)
 	}
-
 	if len(embeddings) == 0 {
 		return nil, fmt.Errorf("embedding provider returned no embedding")
 	}
 
-	retrievalQuery := models.RetrievalQuery{
+	results, err := s.retrieval.Retrieve(ctx, models.RetrievalQuery{
 		TenantID:       tenantID,
 		UserID:         userID,
-		Query:          rewrittenQuery,
+		Query:          query,
 		QueryEmbedding: embeddings[0],
-	}
-	results, err := s.retrieval.Retrieve(ctx, retrievalQuery)
+	})
 	if err != nil {
 		return nil, fmt.Errorf("retrieve context: %w", err)
 	}
 
-	contextText := s.buildBoundedContext(conv, originalQuery, results)
+	contextText := s.buildBoundedContext(conv, query, results)
 
-	generateRequest, err := s.prompt.Build(conv, originalQuery, contextText)
+	generateRequest, err := s.prompt.Build(conv, query, contextText)
 	if err != nil {
 		return nil, fmt.Errorf("build prompt: %w", err)
 	}
 
-	result, err := s.llm.Generate(ctx, generateRequest)
+	answer, err := generate(ctx, generateRequest)
 	if err != nil {
-		return nil, fmt.Errorf("generate answer: %w", err)
+		return nil, err
 	}
-
-	answer := result.Text
-
 	if answer == "" {
 		return nil, fmt.Errorf("LLM returned an empty response")
 	}
 
-	sources, messageSources, err := s.citation.Resolve(ctx, result.Text, results)
-	if err != nil {
-		return nil, err
-	}
-
-	assistantMessage, err := s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleAssistant, result.Text)
-	if err != nil {
-		return nil, err
-	}
-
-	for i := range messageSources {
-		messageSources[i].MessageID = assistantMessage.ID
-	}
-
-	if err := s.chatMutator.CreateMessageSources(ctx, userID, tenantID, assistantMessage.ID, messageSources); err != nil {
-		return nil, err
-	}
-
-	return &models.ChatResponse{
-		ConversationID: req.ConversationID,
-		MessageID:      assistantMessage.ID,
-		Answer:         answer,
-		Sources:        sources,
-	}, nil
-}
-
-func (s *Service) StreamChat(ctx context.Context, userID, tenantID uuid.UUID, req *models.ChatRequest, onToken func(string) error) (*models.ChatResponse, error) {
-	if req == nil {
-		return nil, fmt.Errorf("chat request is required")
-	}
-
-	if userID == uuid.Nil {
-		return nil, fmt.Errorf("user ID is required")
-	}
-
-	if tenantID == uuid.Nil {
-		return nil, fmt.Errorf("tenant ID is required")
-	}
-
-	if req.ConversationID == uuid.Nil {
-		return nil, fmt.Errorf("conversation ID is required")
-	}
-
-	if req.Message == "" {
-		return nil, fmt.Errorf("message is required")
-	}
-
-	conv, err := s.conversationService.GetConversation(ctx, userID, tenantID, req.ConversationID)
-	if err != nil {
-		return nil, fmt.Errorf("get conversation: %w", err)
-	}
-
-	_, err = s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleUser, req.Message)
-	if err != nil {
-		return nil, fmt.Errorf("save user message: %w", err)
-	}
-
-	embeddings, err := s.embedding.Embed(ctx, []string{req.Message})
-	if err != nil {
-		return nil, fmt.Errorf("embed query: %w", err)
-	}
-
-	if len(embeddings) == 0 {
-		return nil, fmt.Errorf("embedding provider returned no embedding")
-	}
-
-	retrievalQuery := models.RetrievalQuery{
-		TenantID:       tenantID,
-		UserID:         userID,
-		Query:          req.Message,
-		QueryEmbedding: embeddings[0],
-	}
-	results, err := s.retrieval.Retrieve(ctx, retrievalQuery)
-	if err != nil {
-		return nil, fmt.Errorf("retrieve context: %w", err)
-	}
-
-	contextText := s.buildBoundedContext(conv, req.Message, results)
-
-	generateRequest, err := s.prompt.Build(conv, req.Message, contextText)
-	if err != nil {
-		return nil, fmt.Errorf("build prompt: %w", err)
-	}
-
-	events := s.llm.Stream(ctx, generateRequest.Prompt)
-
-	var answer strings.Builder
-
-	for event := range events {
-		if event.Err != nil {
-			return nil, fmt.Errorf("LLM stream: %w", event.Err)
-		}
-		if event.Content != "" {
-			answer.WriteString(event.Content)
-			if onToken != nil {
-				if err := onToken(event.Content); err != nil {
-					return nil, fmt.Errorf("send token: %w", err)
-				}
-			}
-		}
-	}
-
-	finalAnswer := answer.String()
-
-	if finalAnswer == "" {
-		return nil, fmt.Errorf("LLM returned an empty response")
-	}
-
-	sources, messageSources, err := s.citation.Resolve(ctx, finalAnswer, results)
+	sources, messageSources, err := s.citation.Resolve(ctx, answer, results)
 	if err != nil {
 		return nil, fmt.Errorf("resolve citations: %w", err)
 	}
 
-	assistantMessage, err := s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleAssistant, finalAnswer)
+	assistantMessage, err := s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleAssistant, answer)
 	if err != nil {
 		return nil, fmt.Errorf("save assistant message: %w", err)
 	}
-
 	for i := range messageSources {
 		messageSources[i].MessageID = assistantMessage.ID
 	}
-
 	if err := s.chatMutator.CreateMessageSources(ctx, userID, tenantID, assistantMessage.ID, messageSources); err != nil {
 		return nil, fmt.Errorf("save message sources: %w", err)
 	}
@@ -269,7 +170,7 @@ func (s *Service) StreamChat(ctx context.Context, userID, tenantID uuid.UUID, re
 	return &models.ChatResponse{
 		ConversationID: req.ConversationID,
 		MessageID:      assistantMessage.ID,
-		Answer:         finalAnswer,
+		Answer:         answer,
 		Sources:        sources,
 	}, nil
 }

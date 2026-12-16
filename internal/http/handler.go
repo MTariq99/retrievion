@@ -1,14 +1,18 @@
 package http
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"go.uber.org/zap"
 
 	"github.com/mtariq99/retrievion/internal/auth"
 	"github.com/mtariq99/retrievion/internal/chat"
+	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/document"
+	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/internal/middleware"
 	"github.com/mtariq99/retrievion/internal/sources"
 	"github.com/mtariq99/retrievion/internal/tenants"
@@ -24,15 +28,7 @@ type Handler struct {
 	sourcesHandler *sources.Handler
 }
 
-func NewHandler(
-	logger *zap.Logger,
-	phantom *middleware.PhantomTokenMiddleware,
-	AuthHandler *auth.Handler,
-	document *document.Handler,
-	chat *chat.Handler,
-	th *tenants.TenantHandler,
-	sourcesHandler *sources.Handler,
-) *Handler {
+func NewHandler(logger *zap.Logger, phantom *middleware.PhantomTokenMiddleware, AuthHandler *auth.Handler, document *document.Handler, chat *chat.Handler, th *tenants.TenantHandler, sourcesHandler *sources.Handler) *Handler {
 	return &Handler{
 		logger:         logger,
 		phantom:        phantom,
@@ -49,12 +45,19 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
+	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
+	r.GET("/debug/sentry", func(c *gin.Context) {
+		panic("Sentry integration test")
+	})
+	r.GET("/debug/handler-error", func(c *gin.Context) {
+		errs.HandlerError(c, errors.New("centralized Sentry capture test"))
+	})
 	authRoutes := r.Group("/auth")
 	{
 		authRoutes.POST("/register", h.Auth.CreateUser)
 		authRoutes.POST("/login", h.Auth.Login)
 		authRoutes.POST("/refresh", h.Auth.Refresh)
-		authRoutes.POST("/logout", h.Auth.Logout)
+		authRoutes.POST("/logout", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken(), h.Auth.Logout)
 		authRoutes.POST("/service/token", h.Auth.IssueServiceToken)
 		authRoutes.POST("/select-tenant", h.Auth.SelectTenant)
 	}
@@ -64,7 +67,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 
 	documents := api.Group("/documents")
 	{
-		documents.POST("", h.document.UploadDocument)
+		documents.POST("",
+			middleware.WithDeadlines(consts.UploadReadDeadline, consts.UploadWriteDeadline),
+			h.document.UploadDocument)
 		documents.GET("", h.document.ListDocuments)
 		documents.GET("/:id", h.document.GetDocument)
 		documents.DELETE("/:id", h.document.DeleteDocument)
@@ -74,8 +79,12 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	{
 		chats.POST("/conversations", h.chat.CreateConversation)
 		chats.GET("/conversations/:id", h.chat.GetConversation)
-		chats.POST("/conversations/messages", h.chat.Chat)
-		chats.POST("/conversations/:id/stream", h.chat.StreamChat)
+		chats.POST("/conversations/messages",
+			middleware.WithDeadlines(0, consts.ChatWriteDeadline),
+			h.chat.Chat)
+		chats.POST("/conversations/:id/stream",
+			middleware.WithDeadlines(0, consts.ChatWriteDeadline),
+			h.chat.StreamChat)
 	}
 
 	tenantsInvitations := api.Group("/tenants/invitations")
@@ -83,14 +92,16 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 		tenantsInvitations.POST("", h.TenantHandler.InviteUsers)
 		tenantsInvitations.POST("/resend", h.TenantHandler.ResendInvitations)
 	}
-	sources := api.Group("/sources")
+
+	sourceRoutes := api.Group("/sources")
 	{
-		sources.POST("/web", h.sourcesHandler.CreateWeb)
-		sources.GET("", h.sourcesHandler.List)
-		sources.GET("/:id", h.sourcesHandler.Get)
-		sources.DELETE("/:id", h.sourcesHandler.Remove)
-		sources.POST("/:id/sync", h.sourcesHandler.Sync)
-		sources.GET("/:id/runs", h.sourcesHandler.Runs)
+		sourceRoutes.POST("/web", h.sourcesHandler.CreateWeb)
+		sourceRoutes.GET("", h.sourcesHandler.List)
+		sourceRoutes.GET("/:id", h.sourcesHandler.Get)
+		sourceRoutes.DELETE("/:id", h.sourcesHandler.Remove)
+		sourceRoutes.POST("/:id/sync", h.sourcesHandler.Sync)
+		sourceRoutes.GET("/:id/runs", h.sourcesHandler.Runs)
 	}
+
 	r.POST("/api/v1/tenants/invitations/accept", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken(), h.TenantHandler.AcceptInvitation)
 }

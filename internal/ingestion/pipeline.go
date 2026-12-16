@@ -14,6 +14,9 @@ import (
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/models"
 	"github.com/mtariq99/retrievion/pkg/objectstorage"
+	"github.com/mtariq99/retrievion/pkg/tracing"
+	otelattribute "go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type EmbeddingProvider interface {
@@ -37,11 +40,15 @@ func NewPipeline(repo *Repository, storage objectstorage.Storage, parser Parser,
 }
 
 func (p *Pipeline) Process(ctx context.Context, job models.Job) error {
+	ctx, span := tracing.StartSpan(ctx, "ingestion.process", otelattribute.String("job.id", job.JobID.String()), otelattribute.String("document.id", job.DocumentID.String()))
+	defer span.End()
+
 	attempt, err := p.repo.MarkJobProcessing(ctx, job.JobID)
 	if err != nil {
-		return err
+		return p.fail(ctx, job, fmt.Errorf("mark job processing: %w", err))
 	}
 	job.Attempt = attempt
+	span.SetAttributes(otelattribute.Int("job.attempt", attempt))
 
 	version, err := p.repo.GetVersionForIngestion(ctx, job.DocumentVersionID)
 	if err != nil {
@@ -49,13 +56,17 @@ func (p *Pipeline) Process(ctx context.Context, job models.Job) error {
 	}
 	tenantID := version.TenantID
 
-	obj, err := p.storage.Download(ctx, version.StorageKey)
+	dctx, end := stage(ctx, "ingestion.download")
+	obj, err := p.storage.Download(dctx, version.StorageKey)
+	end(err)
 	if err != nil {
 		return p.fail(ctx, job, fmt.Errorf("download object: %w", err))
 	}
 	defer obj.Close()
 
-	parsed, err := p.parser.Parse(ctx, obj, version.MimeType)
+	pctx, end := stage(ctx, "ingestion.parse")
+	parsed, err := p.parser.Parse(pctx, obj, version.MimeType)
+	end(err)
 	if err != nil {
 		return p.fail(ctx, job, fmt.Errorf("parse document: %w", err))
 	}
@@ -63,7 +74,9 @@ func (p *Pipeline) Process(ctx context.Context, job models.Job) error {
 		p.logger.Warn("document parsed with warnings", zap.String("job_id", job.JobID.String()), zap.String("warning", w))
 	}
 
-	chunks, err := p.chunker.Chunk(ctx, parsed, job.DocumentVersionID)
+	cctx, end := stage(ctx, "ingestion.chunk")
+	chunks, err := p.chunker.Chunk(cctx, parsed, job.DocumentVersionID)
+	end(err)
 	if err != nil {
 		return p.fail(ctx, job, fmt.Errorf("chunk document: %w", err))
 	}
@@ -72,7 +85,7 @@ func (p *Pipeline) Process(ctx context.Context, job models.Job) error {
 	var textChunkIDs []uuid.UUID
 	for _, c := range chunks {
 		if c.IsParent {
-			continue // only children are embedded (README §19)
+			continue
 		}
 		texts = append(texts, c.Content)
 		textChunkIDs = append(textChunkIDs, c.ID)
@@ -80,46 +93,87 @@ func (p *Pipeline) Process(ctx context.Context, job models.Job) error {
 
 	embeddings := make(map[uuid.UUID][]float32, len(texts))
 	if len(texts) > 0 {
-		vectors, err := p.embedder.Embed(ctx, texts)
+		ectx, end := stage(ctx, "ingestion.embed")
+		vectors, err := p.embedder.Embed(ectx, texts)
+		if err == nil && len(vectors) != len(texts) {
+			err = fmt.Errorf("embedding count mismatch: got %d, want %d", len(vectors), len(texts))
+		}
+		end(err)
 		if err != nil {
 			return p.fail(ctx, job, fmt.Errorf("generate embeddings: %w", err))
-		}
-		if len(vectors) != len(texts) {
-			return p.fail(ctx, job, fmt.Errorf("embedding count mismatch: got %d, want %d", len(vectors), len(texts)))
 		}
 		for i, id := range textChunkIDs {
 			embeddings[id] = vectors[i]
 		}
 	}
 
-	if err := p.repo.StoreChunks(ctx, tenantID, version.DocumentID, chunks, embeddings); err != nil {
+	sctx, end := stage(ctx, "ingestion.store_chunks")
+	err = p.repo.StoreChunks(sctx, tenantID, version.DocumentID, chunks, embeddings)
+	end(err)
+	if err != nil {
 		return p.fail(ctx, job, fmt.Errorf("store chunks: %w", err))
 	}
 
-	if err := p.repo.ActivateVersion(ctx, job.JobID, job.DocumentID, job.DocumentVersionID, job.Attempt); err != nil {
+	actx, end := stage(ctx, "ingestion.activate_version")
+	err = p.repo.ActivateVersion(actx, job.JobID, job.DocumentID, job.DocumentVersionID, job.Attempt)
+	end(err)
+	if err != nil {
 		return p.fail(ctx, job, fmt.Errorf("activate version: %w", err))
 	}
 
 	if err := p.repo.MarkJobCompleted(ctx, job.JobID, job.Attempt); err != nil {
-		return fmt.Errorf("mark job completed: %w", err)
+		return p.fail(ctx, job, fmt.Errorf("mark job completed: %w", err))
 	}
 
+	span.SetAttributes(otelattribute.String("ingestion.outcome", "completed"))
 	return nil
 }
 
+func stage(ctx context.Context, name string) (context.Context, func(error)) {
+	ctx, span := tracing.StartSpan(ctx, name)
+	return ctx, func(err error) {
+		if err != nil {
+			tracing.RecordSpanFailure(span, err, name+" failed")
+		}
+		span.End()
+	}
+}
+
 func (p *Pipeline) fail(ctx context.Context, job models.Job, cause error) error {
+	span := trace.SpanFromContext(ctx)
+
+	tracing.RecordSpanFailure(span, cause, "ingestion processing failed")
+
+	// Bookkeeping must survive cancellation.
+	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+
 	if errors.Is(cause, errs.ErrPermanent) || job.Attempt >= consts.IngestionMaxAttempts {
-		if markErr := p.repo.MarkJobFailed(ctx, job.JobID, job.Attempt, cause); markErr != nil {
+		span.SetAttributes(
+			otelattribute.String("ingestion.outcome", "failed"),
+		)
+
+		if markErr := p.repo.MarkJobFailed(bctx, job.JobID, job.Attempt, cause); markErr != nil {
+			span.RecordError(markErr)
 			return fmt.Errorf("%w (also failed to record failure: %v)", cause, markErr)
 		}
+
 		return cause
 	}
 
 	delay := retryDelay(job.Attempt)
-	if err := p.repo.ScheduleRetry(ctx, job, cause, delay); err != nil {
+
+	if err := p.repo.ScheduleRetry(bctx, job, cause, delay); err != nil {
+		span.RecordError(err)
+		span.SetAttributes(otelattribute.String("ingestion.outcome", "retry_scheduling_failed"))
+
 		return fmt.Errorf("%w (also failed to schedule retry: %v)", cause, err)
 	}
+
+	span.SetAttributes(otelattribute.String("ingestion.outcome", "retry_scheduled"), otelattribute.Int64("ingestion.retry_delay_ms", delay.Milliseconds()))
+
 	p.logger.Warn("ingestion job scheduled for retry", zap.String("job_id", job.JobID.String()), zap.Int("attempt", job.Attempt), zap.Duration("delay", delay), zap.Error(cause))
+
 	return nil
 }
 

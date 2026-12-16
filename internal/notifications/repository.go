@@ -41,7 +41,7 @@ func (nr *NotificationRepository) FindPendingInvitation(ctx context.Context, tok
 func (nr *NotificationRepository) Claim(ctx context.Context, messageID, invitationID uuid.UUID, reclaimAfter time.Duration) (consts.DeliveryState, error) {
 	var claimed uuid.UUID
 	insertEmailNotificationLog := `
-	INSERT INTO email_notification_log(
+	INSERT INTO email_invitation_log(
 	message_id,
 	invitation_id,
 	status
@@ -50,10 +50,10 @@ func (nr *NotificationRepository) Claim(ctx context.Context, messageID, invitati
 	($1,$2,'sending')
 	ON CONFLICT(message_id) DO UPDATE
 	set status = 'sending',updated_at=now()
-	WHERE email_invitation_log.status = 'failed' OR (email_invitation_log.status = 'sending' AND email_invitation_log.updated_at < now()-make_interval(secs=>$3))
+	WHERE email_invitation_log.status = 'failed' OR (email_invitation_log.status = 'sending' AND email_invitation_log.updated_at < now()-make_interval(secs=>$3::double precision))
 	RETURNING message_id
 	`
-	err := nr.db.QueryRowContext(ctx, insertEmailNotificationLog, messageID, invitationID, reclaimAfter).Scan(&claimed)
+	err := nr.db.QueryRowContext(ctx, insertEmailNotificationLog, messageID, invitationID, reclaimAfter.Seconds()).Scan(&claimed)
 	if err == nil {
 		return consts.DeliveryClaimed, nil
 	}

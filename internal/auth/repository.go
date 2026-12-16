@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"strings"
 
 	"github.com/google/uuid"
 
@@ -30,7 +29,7 @@ func (r *Repository) CreateUser(ctx context.Context, u *models.User) error {
 	err := r.db.QueryRowContext(ctx, query, u.Email, u.PasswordHash, u.Name).
 		Scan(&u.ID, &u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
-		if isUniqueViolation(err) {
+		if errs.IsUniqueViolation(err) {
 			return errs.ErrAlreadyExists
 		}
 		return errs.RepositoryError(err)
@@ -215,7 +214,7 @@ func (r *Repository) CreateUserWithTenant(ctx context.Context, u *models.User, t
 	`
 	if err := tx.QueryRowContext(ctx, userQuery, u.Email, u.PasswordHash, u.Name, u.Role).
 		Scan(&u.ID, &u.Role, &u.CreatedAt, &u.UpdatedAt); err != nil {
-		if isUniqueViolation(err) {
+		if errs.IsUniqueViolation(err) {
 			return nil, errs.ErrAlreadyExists
 		}
 		return nil, errs.RepositoryError(err)
@@ -245,14 +244,6 @@ func (r *Repository) CreateUserWithTenant(ctx context.Context, u *models.User, t
 	}
 
 	return tenant, nil
-}
-
-func isUniqueViolation(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := err.Error()
-	return strings.Contains(msg, "duplicate key value") || strings.Contains(msg, "SQLSTATE 23505")
 }
 
 func (r *Repository) GetUserTenantChoices(ctx context.Context, userID uuid.UUID) ([]models.TenantChoice, error) {

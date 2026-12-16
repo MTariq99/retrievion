@@ -130,21 +130,36 @@ func (h *Handler) Refresh(c *gin.Context) {
 func (h *Handler) Logout(c *gin.Context) {
 	userIDAny, exists := c.Get(consts.UserID)
 	if !exists {
-		c.JSON(http.StatusBadRequest, response.ErrResp(http.StatusBadRequest, "user ID is required"))
+		errs.HandlerError(c, errs.ErrUnauthorized)
 		return
 	}
-	userID, err := utils.ParseUUID(userIDAny.(string), "user id")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, response.ErrResp(http.StatusBadRequest, err.Error()))
+
+	var userID uuid.UUID
+	switch v := userIDAny.(type) {
+	case uuid.UUID:
+		userID = v
+	case string:
+		parsed, err := utils.ParseUUID(v, "user id")
+		if err != nil {
+			errs.HandlerError(c, err)
+			return
+		}
+		userID = parsed
+	default:
+		errs.HandlerError(c, errs.ErrUnauthorized)
+		return
+	}
+	if userID == uuid.Nil {
+		errs.HandlerError(c, errs.ErrUnauthorized)
 		return
 	}
 
 	if err := h.tokenService.RevokeAllUserTokens(c.Request.Context(), userID); err != nil {
-		c.JSON(http.StatusInternalServerError, response.ErrResp(http.StatusInternalServerError, "failed to revoke token"))
+		errs.HandlerError(c, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, gin.H{"message": "logged out"})
+	response.WriteEmptySuccessResponse(c, "logged out")
 }
 
 func (h *Handler) IssueServiceToken(c *gin.Context) {

@@ -1,0 +1,2 @@
+ALTER TABLE data_sources
+DROP COLUMN credentials_key_version;

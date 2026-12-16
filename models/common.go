@@ -68,7 +68,7 @@ type ListResponse[T any] struct {
 }
 
 type Response struct {
-	Data    interface{} `josn:"data"`
+	Data    interface{} `json:"data"`
 	Message string      `json:"message"`
 	Status  int         `json:"status"`
 }

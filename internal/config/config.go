@@ -86,6 +86,22 @@ func Load() (*models.Config, error) {
 	if Cfg.LLM.MaxContextTokens == 0 {
 		Cfg.LLM.MaxContextTokens = 8000
 	}
+	if Cfg.LLM.RequestsPerMinute == 0 {
+		Cfg.LLM.RequestsPerMinute = 5 // matches today's ~4.6/min; raise to your API tier's quota
+	}
+	if Cfg.LLM.RequestBurst == 0 {
+		Cfg.LLM.RequestBurst = 2 // lets one chat's rewrite + answer go back-to-back
+	}
+	// LLM pricing defaults (USD per 1M tokens). Verify against current Gemini pricing.
+	if !viper.IsSet("LLM_INPUT_PRICE_PER_MILLION") {
+		Cfg.LLM.InputPricePerMillion = 0.30
+	}
+	if !viper.IsSet("LLM_OUTPUT_PRICE_PER_MILLION") {
+		Cfg.LLM.OutputPricePerMillion = 2.50
+	}
+	if Cfg.LLM.TokenizerModel == "" {
+		Cfg.LLM.TokenizerModel = "gemini-2.5-flash"
+	}
 
 	if Cfg.Database.URL == "" && Cfg.Database.DSN == "" {
 		return nil, fmt.Errorf(

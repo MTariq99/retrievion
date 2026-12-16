@@ -22,6 +22,7 @@ import (
 	"github.com/mtariq99/retrievion/internal/retrieval"
 
 	"github.com/mtariq99/retrievion/internal/config"
+	"github.com/mtariq99/retrievion/internal/credentials"
 	httpHandler "github.com/mtariq99/retrievion/internal/http"
 	"github.com/mtariq99/retrievion/internal/middleware"
 	"github.com/mtariq99/retrievion/internal/sources"
@@ -36,6 +37,7 @@ func InitializeAPI(
 ) (*httpHandler.Handler, func(), error) {
 	wire.Build(
 		config.Load,
+		credentials.NewFromConfig,
 		// Infrastructure
 		storage.NewRedis,
 		objectstorage.NewB2Storage,

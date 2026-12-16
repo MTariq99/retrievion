@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/models"
@@ -82,8 +81,7 @@ func (tr *TenantRepository) CreateTenantInvitations(ctx context.Context, tenantI
 			VALUES ($1, $2, $3, $4, $5, $6)`,
 			tenantID, invitedBy, inv.Email, inv.Role, inv.TokenHash, expiresAt.UTC(),
 		); err != nil {
-			var pgErr *pgconn.PgError
-			if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+			if errs.IsUniqueViolation(err) {
 				return fmt.Errorf("%s: %w", inv.Email, errs.ErrInvitationAlreadyPending)
 			}
 			return fmt.Errorf("insert invitation for %s: %w", inv.Email, err)
@@ -222,9 +220,12 @@ func (tr *TenantRepository) AcceptInvitation(ctx context.Context, userID uuid.UU
 		return fmt.Errorf("find invitation: %w", err)
 	}
 
-	if consts.InvitationStatus(status) != consts.InvitationStatusPending || !expiresAt.After(time.Now().UTC()) || !strings.EqualFold(strings.TrimSpace(invitationEmail), strings.TrimSpace(email)) {
+	if consts.InvitationStatus(status) != consts.InvitationStatusPending ||
+		!expiresAt.After(time.Now().UTC()) ||
+		!strings.EqualFold(strings.TrimSpace(invitationEmail), strings.TrimSpace(email)) {
 		return errs.ErrInvalidInvitationToken
 	}
+
 	tenantMemberInsertion := `
         INSERT INTO tenant_members (tenant_id, user_id, role)
         VALUES ($1, $2, $3)
@@ -242,9 +243,9 @@ func (tr *TenantRepository) AcceptInvitation(ctx context.Context, userID uuid.UU
 	`
 	result, err := tx.ExecContext(
 		ctx, updateInvitationStatus,
-		invitationID,
 		consts.InvitationStatusAccepted,
 		userID,
+		invitationID,
 		consts.InvitationStatusPending,
 	)
 	if err != nil {

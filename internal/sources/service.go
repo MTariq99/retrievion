@@ -12,6 +12,7 @@ import (
 
 	"github.com/mtariq99/retrievion/internal/connectors/web"
 	"github.com/mtariq99/retrievion/internal/consts"
+	"github.com/mtariq99/retrievion/internal/credentials"
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/models"
 	"go.uber.org/zap"
@@ -25,6 +26,8 @@ type sourceMutator interface {
 	CreateSource(ctx context.Context, s *models.DataSource) error
 	DeleteSource(ctx context.Context, tenantID, id uuid.UUID) error
 	EnqueueRun(ctx context.Context, tenantID, sourceID uuid.UUID, requestedBy *uuid.UUID) (uuid.UUID, error)
+	SaveCredentials(ctx context.Context, tenantID, sourceID uuid.UUID, ciphertext []byte, keyVersion string) error
+	CreateDatabaseSourceWithCredentials(ctx context.Context, source *models.DataSource, ciphertext []byte, keyVersion string) (uuid.UUID, error)
 }
 type sourceReader interface {
 	GetSource(ctx context.Context, tenantID, id uuid.UUID) (*models.DataSource, error)
@@ -38,15 +41,18 @@ type Service struct {
 	logger        *zap.Logger
 	config        *models.Config
 	users         MembershipReader
+	encryptor     credentials.Encryptor
 }
 
-func NewService(repo *Repository, logger *zap.Logger, config *models.Config, usersRepo MembershipReader) *Service {
+func NewService(repo *Repository, logger *zap.Logger, config *models.Config, usersRepo MembershipReader, encryptor credentials.Encryptor,
+) *Service {
 	return &Service{
 		sourceMutator: repo,
 		sourceReader:  repo,
 		logger:        logger,
 		config:        config,
 		users:         usersRepo,
+		encryptor:     encryptor,
 	}
 }
 
@@ -81,7 +87,7 @@ func (s *Service) CreateWebSource(ctx context.Context, tenantID, userID uuid.UUI
 	cfg, _ := json.Marshal(models.WebSourceConfig{URLs: urls})
 
 	src := &models.DataSource{
-		ID: uuid.New(), TenantID: tenantID, Type: models.SourceTypeWeb, Name: name,
+		ID: uuid.New(), TenantID: tenantID, Type: consts.SourceTypeWeb, Name: name,
 		Config: cfg, SyncIntervalSeconds: req.SyncIntervalSeconds, CreatedBy: userID,
 	}
 	if err := s.sourceMutator.CreateSource(ctx, src); err != nil {

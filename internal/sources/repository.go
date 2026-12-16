@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/models"
 )
@@ -479,4 +481,143 @@ func (r *Repository) peekLatestVersion(ctx context.Context, tenantID, sourceID u
 		return nil, errs.RepositoryError(err)
 	}
 	return &latest, nil
+}
+
+func (r *Repository) SaveCredentials(ctx context.Context, tenantId, sourceId uuid.UUID, cipherText []byte, keyVersion string) error {
+	if tenantId == uuid.Nil || sourceId == uuid.Nil || len(cipherText) == 0 || keyVersion == "" {
+		return errs.ErrMissingRequiredFields
+	}
+	updateDataSource := `
+		UPDATE data_sources
+		SET credentials_encrypted = $1,
+		    credentials_key_version = $2,
+		    updated_at = now()
+		WHERE id = $3
+		  AND tenant_id = $4
+		  AND type = 'database'
+		  AND deleted_at IS NULL
+	`
+	result, err := r.db.ExecContext(ctx, updateDataSource, cipherText, keyVersion, sourceId, tenantId)
+	if err != nil {
+		return errs.RepositoryError(err)
+	}
+	rowsAffected, err := result.RowsAffected()
+	if err != nil {
+		return errs.RepositoryError(err)
+	}
+	if rowsAffected == 0 {
+		return errs.ErrNotFound
+	}
+	return nil
+}
+
+func (r *Repository) GetCredentials(ctx context.Context, tenantID, sourceID uuid.UUID) ([]byte, string, error) {
+	if tenantID == uuid.Nil || sourceID == uuid.Nil {
+		return nil, "", errs.ErrMissingRequiredFields
+	}
+
+	var ciphertext []byte
+	var keyVersion string
+
+	credentialsLookup := `
+		SELECT credentials_encrypted, credentials_key_version
+		FROM data_sources
+		WHERE id = $1
+		  AND tenant_id = $2
+		  AND type = 'database'
+		  AND deleted_at IS NULL
+	`
+	err := r.db.QueryRowContext(
+		ctx, credentialsLookup,
+		sourceID,
+		tenantID,
+	).Scan(&ciphertext, &keyVersion)
+
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", errs.ErrNotFound
+	}
+
+	if err != nil {
+		return nil, "", errs.RepositoryError(err)
+	}
+
+	if len(ciphertext) == 0 || keyVersion == "" {
+		return nil, "", fmt.Errorf("database source %s has no stored credentials", sourceID)
+	}
+
+	return ciphertext, keyVersion, nil
+}
+
+func (r *Repository) CreateDatabaseSourceWithCredentials(ctx context.Context, s *models.DataSource, ciphertext []byte, keyVersion string) (uuid.UUID, error) {
+	if s == nil || s.ID == uuid.Nil || s.TenantID == uuid.Nil || s.CreatedBy == uuid.Nil || s.Type != consts.SourceTypeDatabase || len(ciphertext) == 0 || keyVersion == "" {
+		return uuid.Nil, errs.ErrMissingRequiredFields
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return uuid.Nil, errs.RepositoryError(err)
+	}
+	defer tx.Rollback()
+
+	var interval any
+	if s.SyncIntervalSeconds != nil {
+		interval = *s.SyncIntervalSeconds
+	}
+
+	_, err = tx.ExecContext(
+		ctx, `
+		INSERT INTO data_sources (
+			id,
+			tenant_id,
+			type,
+			name,
+			config,
+			credentials_encrypted,
+			credentials_key_version,
+			sync_interval_seconds,
+			next_sync_at,
+			created_by
+		)
+		VALUES (
+			$1, $2, $3, $4, $5, $6, $7, $8,
+			CASE
+				WHEN $8::int IS NULL THEN NULL
+				ELSE now() + make_interval(secs => $8)
+			END,
+			$9
+		)
+	`,
+		s.ID,
+		s.TenantID,
+		s.Type,
+		s.Name,
+		[]byte(s.Config),
+		ciphertext,
+		keyVersion,
+		interval,
+		s.CreatedBy,
+	)
+	if err != nil {
+		return uuid.Nil, errs.RepositoryError(err)
+	}
+
+	var runID uuid.UUID
+	err = tx.QueryRowContext(ctx, `
+		INSERT INTO sync_runs (
+			tenant_id,
+			source_id,
+			requested_by
+		)
+		VALUES ($1, $2, $3)
+		RETURNING id
+	`, s.TenantID, s.ID, s.CreatedBy).Scan(&runID)
+	if err != nil {
+		return uuid.Nil, errs.RepositoryError(err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return uuid.Nil, errs.RepositoryError(err)
+	}
+
+	return runID, nil
 }

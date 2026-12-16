@@ -20,6 +20,8 @@ import (
 	"github.com/mtariq99/retrievion/internal/storage"
 	"github.com/mtariq99/retrievion/internal/tokenizer"
 
+	"github.com/mtariq99/retrievion/internal/connectors/database"
+	"github.com/mtariq99/retrievion/internal/credentials"
 	"github.com/mtariq99/retrievion/internal/tenants"
 	"github.com/mtariq99/retrievion/pkg/objectstorage"
 )
@@ -63,6 +65,7 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 		ingestion.NewPDFParser,
 		ingestion.NewDOCXParser,
 		ingestion.NewSnapshotJSONParser,
+		ingestion.NewDatabaseJSONParser,
 		ingestion.NewParserRegistry,
 		wire.Bind(new(ingestion.Parser), new(*ingestion.ParserRegistry)),
 
@@ -80,7 +83,14 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 		sources.NewSQLIngester,
 		wire.Bind(new(sources.Ingester), new(*sources.SQLIngester)),
 		wire.Bind(new(sources.ObjectStore), new(objectstorage.Storage)),
-		sources.NewWorker,
+		database.NewPostgresConnector,
+		wire.Bind(
+			new(database.Connector),
+			new(*database.PostgresConnector),
+		),
+
+		credentials.NewFromConfig,
+		sources.NewWorkerWithDatabase,
 	)
 
 	return nil, nil, nil

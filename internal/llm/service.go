@@ -77,6 +77,7 @@ func (s *Service) Generate(ctx context.Context, gReq models.GenerateRequest) (mo
 		duration := time.Since(start)
 
 		if err == nil {
+			fmt.Println("err>>>>>>>>>>>>>>>>>>>>>>>>>", err)
 			cost := s.estimateCost(resp.Usage)
 			s.logger.Info("llm generate succeeded", zap.String("model", s.config.LLM.Model), zap.Int("prompt_tokens", resp.Usage.PromptTokens), zap.Int("completion_tokens", resp.Usage.CompletionTokens), zap.Duration("duration", duration), zap.Float64("estimated_cost_usd", cost))
 			return resp, nil

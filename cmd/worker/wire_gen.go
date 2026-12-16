@@ -9,7 +9,9 @@ package main
 import (
 	"database/sql"
 	"github.com/mtariq99/retrievion/internal/config"
+	"github.com/mtariq99/retrievion/internal/connectors/database"
 	"github.com/mtariq99/retrievion/internal/connectors/web"
+	"github.com/mtariq99/retrievion/internal/credentials"
 	"github.com/mtariq99/retrievion/internal/document"
 	"github.com/mtariq99/retrievion/internal/embedding"
 	"github.com/mtariq99/retrievion/internal/ingestion"
@@ -42,7 +44,8 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 	pdfParser := ingestion.NewPDFParser()
 	docxParser := ingestion.NewDOCXParser()
 	snapshotJSONParser := ingestion.NewSnapshotJSONParser()
-	parserRegistry := ingestion.NewParserRegistry(pdfParser, docxParser, snapshotJSONParser)
+	databaseJSONParser := ingestion.NewDatabaseJSONParser()
+	parserRegistry := ingestion.NewParserRegistry(pdfParser, docxParser, snapshotJSONParser, databaseJSONParser)
 	counter, err := tokenizer.NewCounter(modelsConfig)
 	if err != nil {
 		return nil, nil, err
@@ -66,7 +69,12 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 	sourcesRepository := sources.NewRepository(db)
 	fetcher := web.NewFetcher()
 	sqlIngester := sources.NewSQLIngester(sourcesRepository, objectstorageStorage)
-	sourcesWorker := sources.NewWorker(sourcesRepository, fetcher, sqlIngester, logger)
+	postgresConnector := database.NewPostgresConnector()
+	encryptor, err := credentials.NewFromConfig(modelsConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	sourcesWorker := sources.NewWorkerWithDatabase(sourcesRepository, fetcher, sqlIngester, postgresConnector, encryptor, logger)
 	workers := &Workers{
 		Ingestion:       worker,
 		Invitations:     invitationWorker,

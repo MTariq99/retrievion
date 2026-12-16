@@ -13,6 +13,7 @@ import (
 	"github.com/mtariq99/retrievion/internal/citation"
 	"github.com/mtariq99/retrievion/internal/config"
 	"github.com/mtariq99/retrievion/internal/conversation"
+	"github.com/mtariq99/retrievion/internal/credentials"
 	"github.com/mtariq99/retrievion/internal/document"
 	"github.com/mtariq99/retrievion/internal/embedding"
 	"github.com/mtariq99/retrievion/internal/http"
@@ -100,7 +101,11 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	tenantService := tenants.NewTenantService(modelsConfig, repository, tenantRepository, rabbitMQQueue)
 	tenantHandler := tenants.NewTenantHandler(tenantService, modelsConfig)
 	sourcesRepository := sources.NewRepository(db)
-	sourcesService := sources.NewService(sourcesRepository, logger, modelsConfig, repository)
+	encryptor, err := credentials.NewFromConfig(modelsConfig)
+	if err != nil {
+		return nil, nil, err
+	}
+	sourcesService := sources.NewService(sourcesRepository, logger, modelsConfig, repository, encryptor)
 	sourcesHandler := sources.NewSourcesHandler(modelsConfig, sourcesService)
 	httpHandler := http.NewHandler(logger, phantomTokenMiddleware, handler, documentHandler, chatHandler, tenantHandler, sourcesHandler)
 	return httpHandler, func() {

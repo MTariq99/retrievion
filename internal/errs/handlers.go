@@ -3,10 +3,10 @@ package errs
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log"
 	"net/http"
 
+	sentrygin "github.com/getsentry/sentry-go/gin"
 	"github.com/gin-gonic/gin"
 	"github.com/mtariq99/retrievion/internal/response"
 )
@@ -58,17 +58,22 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrInvalidQuery),
 		errors.Is(err, ErrEmptyInput),
 
-		// sources
-		errors.Is(err, ErrInvalidURL),
-		errors.Is(err, ErrBlockedAddress),
-		errors.Is(err, ErrSourceValidation),
-
 		// Chat / invitations
 		errors.Is(err, ErrMissingConversationID),
 		errors.Is(err, ErrMissingMessage),
 		errors.Is(err, ErrInvalidMessage),
 		errors.Is(err, ErrInvalidTitle),
-		errors.Is(err, ErrInvalidInvitation):
+		errors.Is(err, ErrInvalidInvitation),
+		errors.Is(err, ErrInvalidInvitationToken),
+
+		// Uploads
+		errors.Is(err, ErrEmptyFile),
+		errors.Is(err, ErrInvalidFilename),
+		errors.Is(err, ErrMissingDocument),
+
+		// Sources
+		errors.Is(err, ErrMissingSourceID),
+		errors.Is(err, ErrMissingSyncRunID):
 
 		return http.StatusBadRequest
 
@@ -101,15 +106,16 @@ func HTTPStatus(err error) int {
 	// 404 Not Found
 	// ---------------------------------------------------------------------
 	case errors.Is(err, ErrNotFound),
-		errors.Is(err, ErrSourceNotFound):
+		errors.Is(err, ErrSourceNotFound),
+		errors.Is(err, ErrInvitationNotFound):
 
 		return http.StatusNotFound
 
 	// ---------------------------------------------------------------------
 	// 408 Request Timeout
 	// ---------------------------------------------------------------------
-	case errors.Is(err, context.DeadlineExceeded):
-
+	case errors.Is(err, context.DeadlineExceeded),
+		errors.Is(err, context.Canceled):
 		return http.StatusRequestTimeout
 
 	// ---------------------------------------------------------------------
@@ -120,13 +126,15 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrInvitationAlreadyPending),
 		errors.Is(err, ErrDocumentProcessing),
 		errors.Is(err, ErrSourceDuplicate),
-		errors.Is(err, ErrDocumentAlreadyProcessed):
+		errors.Is(err, ErrDocumentAlreadyProcessed),
+		errors.Is(err, ErrDuplicateDocument):
 
 		return http.StatusConflict
 	// ---------------------------------------------------------------------
 	// 413 Payload Too Large
 	// ---------------------------------------------------------------------
-	case errors.Is(err, ErrTooLarge):
+	case errors.Is(err, ErrTooLarge),
+		errors.Is(err, ErrFileTooLarge):
 		return http.StatusRequestEntityTooLarge
 
 	// ---------------------------------------------------------------------
@@ -209,18 +217,17 @@ func HandlerError(c *gin.Context, err error) {
 	if err == nil {
 		return
 	}
-	fmt.Println("error>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>>", err)
+
 	status := HTTPStatus(err)
 
 	if status >= http.StatusInternalServerError {
+		if hub := sentrygin.GetHubFromContext(c); hub != nil {
+			hub.CaptureException(err)
+		}
+
 		log.Printf("internal error: %+v", err)
 
-		response.WriteErrorResponse(
-			c,
-			ErrInternal.Error(),
-			status,
-		)
-
+		response.WriteErrorResponse(c, ErrInternal.Error(), status)
 		return
 	}
 

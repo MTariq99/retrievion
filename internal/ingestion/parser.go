@@ -19,12 +19,15 @@ type ParserRegistry struct {
 	parsers map[string]Parser
 }
 
-func NewParserRegistry(pdf *PDFParser, docx *DOCXParser, snapshot *SnapshotJSONParser) *ParserRegistry {
-	return &ParserRegistry{parsers: map[string]Parser{
-		consts.PDFMIME:      pdf,
-		consts.DOCXMIME:     docx,
-		consts.SnapshotMIME: snapshot,
-	}}
+func NewParserRegistry(pdf *PDFParser, docx *DOCXParser, snapshot *SnapshotJSONParser, database *DatabaseJSONParser) *ParserRegistry {
+	return &ParserRegistry{
+		parsers: map[string]Parser{
+			consts.PDFMIME:            pdf,
+			consts.DOCXMIME:           docx,
+			consts.SNAPESHOTMIME:      snapshot,
+			consts.DATABASERECORDMIME: database,
+		},
+	}
 }
 
 func (r *ParserRegistry) Parse(ctx context.Context, rd io.Reader, mimeType string) (*models.ParsedDocument, error) {

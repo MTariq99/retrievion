@@ -96,8 +96,10 @@ const (
 const MaxDocumentSize = 50 * 1024 * 1024
 
 const (
-	PDFMIME  = "application/pdf"
-	DOCXMIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	PDFMIME            = "application/pdf"
+	DOCXMIME           = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+	DATABASERECORDMIME = "application/vnd.retrievion.database-record+json"
+	SNAPESHOTMIME      = "application/vnd.retrievion.webpage+json"
 )
 
 type DocumentStatus string
@@ -289,8 +291,25 @@ const ShutdownTimeout = 30 * time.Second
 const (
 	DefaultMaxBytes  = 5 << 20 // 5 MiB per page
 	DefaultUserAgent = "RetrievionBot/1.0 (+https://retrievion.example/bot)"
-	SnapshotMIME     = "application/vnd.retrievion.webpage+json"
 	MaxURLsPerSource = 50
 	MaxNameLen       = 100
 	MinSyncInterval  = 300
+)
+
+const (
+	SourceTypeWeb      = "web"
+	SourceTypeDatabase = "database"
+
+	SyncQueued    = "queued"
+	SyncRunning   = "running"
+	SyncCompleted = "completed"
+	SyncFailed    = "failed"
+)
+
+const (
+	// Handler context is 120s; the write deadline must outlive it.
+	ChatWriteDeadline = 130 * time.Second
+	// Uploads read up to 50 MiB and push it to B2 inside the request.
+	UploadReadDeadline  = 2 * time.Minute
+	UploadWriteDeadline = 2 * time.Minute
 )

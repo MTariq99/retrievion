@@ -1,9 +1,11 @@
 package models
 
 type Config struct {
-	App           AppConfig           `mapstructure:",squash"`
-	Server        ServerConfig        `mapstructure:",squash"`
-	Database      DatabaseConfig      `mapstructure:",squash"`
+	App                   AppConfig                   `mapstructure:",squash"`
+	Server                ServerConfig                `mapstructure:",squash"`
+	Database              DatabaseConfig              `mapstructure:",squash"`
+	CredentialsEncryption CredentialsEncryptionConfig `mapstructure:",squash"`
+
 	Redis         RedisConfig         `mapstructure:",squash"`
 	RabbitMQ      RabbitMQConfig      `mapstructure:",squash"`
 	Storage       StorageConfig       `mapstructure:",squash"`
@@ -15,6 +17,11 @@ type Config struct {
 	Observability ObservabilityConfig `mapstructure:",squash"`
 	SMTP          SMTPConfig          `mapstructure:",squash"`
 	FrontEnd      FrontEnd            `mapstructure:",squash"`
+}
+
+type CredentialsEncryptionConfig struct {
+	ActiveKeyVersion string `mapstructure:"DB_CREDENTIALS_ACTIVE_KEY_VERSION"`
+	KeysJSON         string `mapstructure:"DB_CREDENTIALS_ENCRYPTION_KEYS"`
 }
 
 type AppConfig struct {
@@ -68,11 +75,15 @@ type LLMConfig struct {
 	GeminiProjectNumber   string  `mapstructure:"PROJECT_NUMBER"`
 	MaxTokens             int     `mapstructure:"MAX_TOKENS"`
 	Temperature           float64 `mapstructure:"TEMPERATURE"`
-	InputPricePerMillion  float64 `envconfig:"LLM_INPUT_PRICE_PER_MILLION" default:"0.30"`
-	OutputPricePerMillion float64 `envconfig:"LLM_OUTPUT_PRICE_PER_MILLION" default:"2.50"`
+	InputPricePerMillion  float64 `mapstructure:"LLM_INPUT_PRICE_PER_MILLION"`
+	OutputPricePerMillion float64 `mapstructure:"LLM_OUTPUT_PRICE_PER_MILLION"`
 	GenerateURL           string  `mapstructure:"GENERATEURL"`
 	StreamURL             string  `mapstructure:"STREAMURL"`
 	MaxContextTokens      int     `mapstructure:"MAX_CONTEXT_TOKENS"`
+	RequestsPerMinute     int     `mapstructure:"LLM_REQUESTS_PER_MINUTE"`
+	RequestBurst          int     `mapstructure:"LLM_REQUEST_BURST"`
+	TokenizerModel        string  `mapstructure:"TOKENIZER_MODEL"`
+	ThinkingLevel         string  `mapstructure:"LLM_THINKING_LEVEL"` // MINIMAL|LOW|MEDIUM|HIGH; empty = model default
 }
 
 type EmbeddingConfig struct {

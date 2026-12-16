@@ -5,6 +5,7 @@ import (
 	"database/sql"
 
 	"github.com/google/uuid"
+	"github.com/lib/pq"
 	"github.com/mtariq99/retrievion/models"
 )
 
@@ -22,7 +23,7 @@ func (r *ServiceClientRepository) GetByClientID(ctx context.Context, clientID uu
 		ctx,
 		`SELECT id, client_id, secret_hash, tenant_id, name, scopes, revoked_at, created_at
 		 FROM service_clients WHERE client_id = $1`, clientID,
-	).Scan(&sc.ID, &sc.ClientID, &sc.SecretHash, &sc.TenantID, &sc.Name, &sc.Scopes, &sc.RevokedAt, &sc.CreatedAt)
+	).Scan(&sc.ID, &sc.ClientID, &sc.SecretHash, &sc.TenantID, &sc.Name, pq.Array(&sc.Scopes), &sc.RevokedAt, &sc.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -34,7 +35,7 @@ func (r *ServiceClientRepository) Create(ctx context.Context, sc *models.Service
 		ctx,
 		`INSERT INTO service_clients (client_id, secret_hash, tenant_id, name, scopes)
 		 VALUES ($1, $2, $3, $4, $5)`,
-		sc.ClientID, sc.SecretHash, sc.TenantID, sc.Name, sc.Scopes,
+		sc.ClientID, sc.SecretHash, sc.TenantID, sc.Name, pq.Array(sc.Scopes),
 	)
 	return err
 }

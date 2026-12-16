@@ -53,22 +53,29 @@ func (w *Worker) handle(ctx context.Context, msg []byte) (err error) {
 
 func ParseJob(body []byte) (models.Job, error) {
 	var p models.JobPayload
+
 	if err := json.Unmarshal(body, &p); err != nil {
 		return models.Job{}, fmt.Errorf("unmarshal ingestion job: %w", err)
 	}
 
 	jobID, err := uuid.Parse(p.JobID)
-	if err != nil {
-		return models.Job{}, fmt.Errorf("parse job_id: %w", err)
-	}
-	documentID, err := uuid.Parse(p.DocumentID)
-	if err != nil {
-		return models.Job{}, fmt.Errorf("parse document_id: %w", err)
-	}
-	versionID, err := uuid.Parse(p.DocumentVersionID)
-	if err != nil {
-		return models.Job{}, fmt.Errorf("parse version_id: %w", err)
+	if err != nil || jobID == uuid.Nil {
+		return models.Job{}, fmt.Errorf("invalid job_id: %q", p.JobID)
 	}
 
-	return models.Job{JobID: jobID, DocumentID: documentID, DocumentVersionID: versionID}, nil
+	documentID, err := uuid.Parse(p.DocumentID)
+	if err != nil || documentID == uuid.Nil {
+		return models.Job{}, fmt.Errorf("invalid document_id: %q", p.DocumentID)
+	}
+
+	versionID, err := uuid.Parse(p.DocumentVersionID)
+	if err != nil || versionID == uuid.Nil {
+		return models.Job{}, fmt.Errorf("invalid version_id: %q", p.DocumentVersionID)
+	}
+
+	return models.Job{
+		JobID:             jobID,
+		DocumentID:        documentID,
+		DocumentVersionID: versionID,
+	}, nil
 }

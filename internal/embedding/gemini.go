@@ -13,6 +13,7 @@ import (
 	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/models"
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 )
 
 type GeminiProvider struct {
@@ -50,7 +51,8 @@ func NewGeminiProvider(cfg *models.Config) (*GeminiProvider, error) {
 		model:     model,
 		dimension: consts.GeminiDimension,
 		httpClient: &http.Client{
-			Timeout: consts.GeminiTimeout,
+			Timeout:   consts.GeminiTimeout,
+			Transport: otelhttp.NewTransport(http.DefaultTransport),
 		},
 	}, nil
 }

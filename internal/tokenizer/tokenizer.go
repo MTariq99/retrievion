@@ -22,9 +22,9 @@ func New(cfg *models.Config) (*Tokenizer, error) {
 		return nil, fmt.Errorf("tokenizer: config is required")
 	}
 
-	model := strings.TrimSpace(cfg.LLM.Model)
+	model := strings.TrimSpace(cfg.LLM.TokenizerModel)
 	if model == "" {
-		return nil, fmt.Errorf("tokenizer: LLM_MODEL is required")
+		return nil, fmt.Errorf("tokenizer: TOKENIZER_MODEL is required")
 	}
 
 	local, err := geminitokenizer.NewLocalTokenizer(model)

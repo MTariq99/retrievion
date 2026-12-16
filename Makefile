@@ -32,7 +32,8 @@ help: ## Show available commands
 	@echo "  make clean               Remove build artifacts"
 	@echo ""
 	@echo "Docker Compose:"
-	@echo "  make docker-deps         Start PostgreSQL, Redis, RabbitMQ"
+	@echo "  make docker-deps         Start PostgreSQL, Redis, RabbitMQ,Jeager"
+	@echo "  make docker-deps-restart         Restart PostgreSQL, Redis, RabbitMQ,Jeager"
 	@echo "  make docker-up           Start all services"
 	@echo "  make docker-build        Rebuild images and start all services"
 	@echo "  make docker-api          Build and start API and dependencies"
@@ -88,7 +89,10 @@ docker-up: ## Start all services
 	$(COMPOSE) up -d
 
 docker-deps: ## Start infrastructure dependencies only
-	$(COMPOSE) up -d postgres redis rabbitmq
+	$(COMPOSE) up -d postgres redis rabbitmq jaeger
+
+docker-deps-restart: ## Restart infrastructure dependencies including Jaeger
+	$(COMPOSE) restart postgres redis rabbitmq jaeger
 
 docker-build: ## Rebuild images and start all services
 	$(COMPOSE) up -d --build
