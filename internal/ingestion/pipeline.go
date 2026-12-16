@@ -45,8 +45,9 @@ func (p *Pipeline) Process(ctx context.Context, job models.Job) error {
 
 	attempt, err := p.repo.MarkJobProcessing(ctx, job.JobID)
 	if err != nil {
-		return p.fail(ctx, job, fmt.Errorf("mark job processing: %w", err))
+		return fmt.Errorf("mark job processing: %w", err)
 	}
+
 	job.Attempt = attempt
 	span.SetAttributes(otelattribute.Int("job.attempt", attempt))
 
