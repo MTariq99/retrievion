@@ -31,7 +31,7 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 	if err != nil {
 		return nil, nil, err
 	}
-	rabbitMQQueue, err := storage.NewRabbitMQQueue(modelsConfig)
+	rabbitMQQueue, cleanup, err := storage.ProvideRabbitMQ(modelsConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -39,6 +39,7 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 	repository := ingestion.NewRepository(db)
 	objectstorageStorage, err := objectstorage.NewB2Storage(modelsConfig)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
 	pdfParser := ingestion.NewPDFParser()
@@ -48,11 +49,13 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 	parserRegistry := ingestion.NewParserRegistry(pdfParser, docxParser, snapshotJSONParser, databaseJSONParser)
 	counter, err := tokenizer.NewCounter(modelsConfig)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
 	parentChildChunker := ingestion.NewParentChildChunker(counter)
 	geminiProvider, err := embedding.NewGeminiProvider(modelsConfig)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
 	service := embedding.NewService(geminiProvider, logger)
@@ -72,6 +75,7 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 	postgresConnector := database.NewPostgresConnector()
 	encryptor, err := credentials.NewFromConfig(modelsConfig)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
 	sourcesWorker := sources.NewWorkerWithDatabase(sourcesRepository, fetcher, sqlIngester, postgresConnector, encryptor, logger)
@@ -84,5 +88,6 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 		Sources:         sourcesWorker,
 	}
 	return workers, func() {
+		cleanup()
 	}, nil
 }

@@ -11,6 +11,7 @@ import (
 
 	mpg "github.com/golang-migrate/migrate/v4/database/postgres"
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"github.com/cockroachdb/errors"
 	"github.com/golang-migrate/migrate/v4"
@@ -58,7 +59,7 @@ func BuildLogger(env string) (*zap.Logger, error) {
 	if env == "production" {
 		return zap.NewProduction()
 	}
-	return zap.NewDevelopment()
+	return zap.NewDevelopment(zap.AddStacktrace(zapcore.ErrorLevel))
 }
 
 func RunMigrations(dsn, migrationPath string, logger *zap.Logger) error {

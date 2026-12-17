@@ -79,6 +79,9 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 			h.chat.StreamChat)
 	}
 
+	api.GET("/chat/conversations", h.chat.ListConversations)
+	api.DELETE("/chat/conversations/:id", h.chat.DeleteConversation)
+	api.GET("/me", h.Auth.Me)
 	tenantsInvitations := api.Group("/tenants/invitations")
 	{
 		tenantsInvitations.POST("", h.TenantHandler.InviteUsers)

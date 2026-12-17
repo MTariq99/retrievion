@@ -228,3 +228,9 @@ keys/
 .Trashes
 ehthumbs.db
 Thumbs.db
+/eval
+/worker
+/bin/
+TODO.md
+context.md
+design/

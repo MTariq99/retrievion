@@ -47,7 +47,7 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 		notifications.NewInvitationWorker,
 		wire.Struct(new(Workers), "*"),
 		objectstorage.NewB2Storage,
-		storage.NewRabbitMQQueue,
+		storage.ProvideRabbitMQ,
 		storage.ProvideQueue,
 		tokenizer.NewCounter,
 

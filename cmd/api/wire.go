@@ -39,9 +39,9 @@ func InitializeAPI(
 		config.Load,
 		credentials.NewFromConfig,
 		// Infrastructure
-		storage.NewRedis,
+		storage.ProvideRedis,
 		objectstorage.NewB2Storage,
-		storage.NewRabbitMQQueue,
+		storage.ProvideRabbitMQ,
 		storage.ProvideQueue,
 		wire.Bind(
 			new(tenants.InvitationPublisher),

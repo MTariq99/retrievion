@@ -58,7 +58,7 @@ func NewService(repo *Repository, logger *zap.Logger, config *models.Config, use
 }
 
 func (s *Service) CreateWebSource(ctx context.Context, tenantID, userID uuid.UUID, req models.CreateWebSourceRequest) (*models.DataSource, error) {
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeManage(ctx, userID, tenantID); err != nil {
 		return nil, err
 	}
 	name := strings.TrimSpace(req.Name)
@@ -126,14 +126,14 @@ func (s *Service) GetSource(ctx context.Context, tenantID, userID, id uuid.UUID)
 }
 
 func (s *Service) DeleteSource(ctx context.Context, tenantID, userID, id uuid.UUID) error {
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeManage(ctx, userID, tenantID); err != nil {
 		return err
 	}
 	return s.sourceMutator.DeleteSource(ctx, tenantID, id)
 }
 
 func (s *Service) TriggerSync(ctx context.Context, tenantID, userID, id uuid.UUID) (uuid.UUID, error) {
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeManage(ctx, userID, tenantID); err != nil {
 		return uuid.Nil, err
 	}
 	if _, err := s.sourceReader.GetSource(ctx, tenantID, id); err != nil {
@@ -174,7 +174,7 @@ func (s *Service) authorizeTenant(ctx context.Context, userID, tenantID uuid.UUI
 }
 
 func (s *Service) CreateDatabaseSource(ctx context.Context, tenantID, userID uuid.UUID, req models.CreateDatabaseSourceRequest) (*models.DataSource, uuid.UUID, error) {
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeManage(ctx, userID, tenantID); err != nil {
 		return nil, uuid.Nil, err
 	}
 

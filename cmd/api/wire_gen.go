@@ -40,7 +40,7 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	if err != nil {
 		return nil, nil, err
 	}
-	redisClient, err := storage.NewRedis(modelsConfig)
+	redisClient, cleanup, err := storage.ProvideRedis(modelsConfig)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -49,6 +49,7 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	opaqueTokenService := auth.NewOpaqueTokenService(redisClient, tokenConfig, repository)
 	phantomTokenMiddleware, err := middleware.NewPhantomTokenMiddleware(opaqueTokenService, modelsConfig, logger)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
 	service := auth.NewService(repository, modelsConfig, opaqueTokenService, redisClient)
@@ -57,11 +58,13 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	handler := auth.NewHandler(opaqueTokenService, service, modelsConfig, clientService)
 	objectstorageStorage, err := objectstorage.NewB2Storage(modelsConfig)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
 	documentRepository := document.NewRepository(db)
-	rabbitMQQueue, err := storage.NewRabbitMQQueue(modelsConfig)
+	rabbitMQQueue, cleanup2, err := storage.ProvideRabbitMQ(modelsConfig)
 	if err != nil {
+		cleanup()
 		return nil, nil, err
 	}
 	queue := storage.ProvideQueue(rabbitMQQueue)
@@ -75,22 +78,30 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	fusion := retrieval.NewFusion()
 	reranker, err := retrieval.ProvideReranker(modelsConfig)
 	if err != nil {
+		cleanup2()
+		cleanup()
 		return nil, nil, err
 	}
 	retrievalService := retrieval.NewService(vectorRepository, keywordRepository, fusion, reranker)
 	counter, err := tokenizer.NewCounter(modelsConfig)
 	if err != nil {
+		cleanup2()
+		cleanup()
 		return nil, nil, err
 	}
 	builder := prompt.NewBuilder(counter)
 	citationService := citation.NewService()
 	geminiProvider, err := embedding.NewGeminiProvider(modelsConfig)
 	if err != nil {
+		cleanup2()
+		cleanup()
 		return nil, nil, err
 	}
 	embeddingService := embedding.NewService(geminiProvider, logger)
 	client, err := llm.NewClient(modelsConfig, redisClient)
 	if err != nil {
+		cleanup2()
+		cleanup()
 		return nil, nil, err
 	}
 	pricePerMillionTokens := llm.NewPricing(modelsConfig)
@@ -103,11 +114,15 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	sourcesRepository := sources.NewRepository(db)
 	encryptor, err := credentials.NewFromConfig(modelsConfig)
 	if err != nil {
+		cleanup2()
+		cleanup()
 		return nil, nil, err
 	}
 	sourcesService := sources.NewService(sourcesRepository, logger, modelsConfig, repository, encryptor)
 	sourcesHandler := sources.NewSourcesHandler(modelsConfig, sourcesService)
 	httpHandler := http.NewHandler(logger, phantomTokenMiddleware, handler, documentHandler, chatHandler, tenantHandler, sourcesHandler)
 	return httpHandler, func() {
+		cleanup2()
+		cleanup()
 	}, nil
 }
