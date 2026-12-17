@@ -38,26 +38,30 @@ const (
 type ReplayVerdict int
 
 const (
-	Authorization                      = "Authorization"
-	OpaqueTokenID                      = "opaque_token_id"
-	UserID                             = "user_id"
-	UserEmail                          = "user_email"
-	TenantID                           = "tenant_id"
-	IsService                          = "is_service"
-	ClientID                           = "client_id"
-	UserRole                           = "user_role"
-	AccessTokenTTL                     = 24 * time.Hour
-	RefreshTokenTTL                    = 7 * 24 * time.Hour
-	TokenPrefix                        = "tok_"
-	LoginChallengeTTL                  = 5 * time.Minute
-	LoginChallengePrefix               = "login_challenge:"
-	TokenSelectionPrefix               = "sel_"
-	RefreshReuseGrace                  = 10 * time.Second
-	ReplayRetry          ReplayVerdict = iota // within grace: reject, keep sessions
-	ReplayTheft                               // after grace: revoke everything
-	DefaultOutboxBatch   = 50
-	ReclaimAfter         = 5 * time.Minute // must exceed the longest send (20s timeout)
-	StatusTimeout        = 5 * time.Second
+	Authorization                           = "Authorization"
+	OpaqueTokenID                           = "opaque_token_id"
+	UserID                                  = "user_id"
+	UserEmail                               = "user_email"
+	TenantID                                = "tenant_id"
+	IsService                               = "is_service"
+	ClientID                                = "client_id"
+	UserRole                                = "user_role"
+	AccessTokenTTL                          = 24 * time.Hour
+	RefreshTokenTTL                         = 7 * 24 * time.Hour
+	TokenPrefix                             = "tok_"
+	LoginChallengeTTL                       = 5 * time.Minute
+	LoginChallengePrefix                    = "login_challenge:"
+	TokenSelectionPrefix                    = "sel_"
+	RefreshReuseGrace                       = 10 * time.Second
+	ReplayRetry               ReplayVerdict = iota // within grace: reject, keep sessions
+	ReplayTheft                                    // after grace: revoke everything
+	DefaultOutboxBatch        = 50
+	ReclaimAfter              = 5 * time.Minute // must exceed the longest send (20s timeout)
+	OutboxLeaseDuration       = 5 * time.Minute
+	StatusTimeout             = 5 * time.Second
+	RabbitMQPublishTimeout    = 10 * time.Second
+	OutboxPublishWorkers      = 10
+	RabbitMQPublisherChannels = 10
 )
 
 type DeliveryState int

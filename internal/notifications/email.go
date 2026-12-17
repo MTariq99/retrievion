@@ -2,13 +2,19 @@ package notifications
 
 import (
 	"bytes"
+	"context"
+	"crypto/tls"
 	"fmt"
 	"html/template"
+	"net"
 	"net/smtp"
+	"strings"
 	"time"
 
 	"github.com/mtariq99/retrievion/models"
 )
+
+const emailSendTimeout = 20 * time.Second
 
 type EmailService struct {
 	host     string
@@ -19,24 +25,34 @@ type EmailService struct {
 	auth     smtp.Auth
 }
 
-func NewEmailService(cfg *models.Config) *EmailService {
-	if cfg.SMTP.Host == "" {
-		panic("SMTP_HOST is required but not set")
-	}
-	if cfg.SMTP.Port == 0 {
-		panic("SMTP_PORT is required but not set")
-	}
-	if cfg.SMTP.Username == "" {
-		panic("SMTP_USERNAME is required but not set")
-	}
-	if cfg.SMTP.Password == "" {
-		panic("SMTP_PASSWORD is required but not set")
-	}
-	if cfg.SMTP.From == "" {
-		panic("SMTP_FROM is required but not set")
+func NewEmailService(cfg *models.Config) (*EmailService, error) {
+	if cfg == nil {
+		return nil, fmt.Errorf("SMTP configuration is missing")
 	}
 
-	auth := smtp.PlainAuth("", cfg.SMTP.Username, cfg.SMTP.Password, cfg.SMTP.Host)
+	if strings.TrimSpace(cfg.SMTP.Host) == "" {
+		return nil, fmt.Errorf("SMTP_HOST is required but not set")
+	}
+	if cfg.SMTP.Port < 1 || cfg.SMTP.Port > 65535 {
+		return nil, fmt.Errorf("SMTP_PORT must be between 1 and 65535")
+	}
+	if strings.TrimSpace(cfg.SMTP.Username) == "" {
+		return nil, fmt.Errorf("SMTP_USERNAME is required but not set")
+	}
+	if strings.TrimSpace(cfg.SMTP.Password) == "" {
+		return nil, fmt.Errorf("SMTP_PASSWORD is required but not set")
+	}
+	if strings.TrimSpace(cfg.SMTP.From) == "" {
+		return nil, fmt.Errorf("SMTP_FROM is required but not set")
+	}
+
+	auth := smtp.PlainAuth(
+		"",
+		cfg.SMTP.Username,
+		cfg.SMTP.Password,
+		cfg.SMTP.Host,
+	)
+
 	return &EmailService{
 		host:     cfg.SMTP.Host,
 		port:     cfg.SMTP.Port,
@@ -44,7 +60,7 @@ func NewEmailService(cfg *models.Config) *EmailService {
 		password: cfg.SMTP.Password,
 		from:     cfg.SMTP.From,
 		auth:     auth,
-	}
+	}, nil
 }
 
 func (e *EmailService) SendEmailVerificationOTP(to, name, otp string) error {
@@ -58,6 +74,7 @@ func (e *EmailService) SendEmailVerificationOTP(to, name, otp string) error {
 	if err != nil {
 		return fmt.Errorf("failed to render verification template: %w", err)
 	}
+
 	return e.send(to, "Verify your Retrievion account", body)
 }
 
@@ -72,36 +89,143 @@ func (e *EmailService) SendForgotPasswordOTP(to, name, otp string) error {
 	if err != nil {
 		return fmt.Errorf("failed to render forgot password template: %w", err)
 	}
+
 	return e.send(to, "Reset your Retrievion password", body)
 }
 
-func (e *EmailService) SendUserInvitation(to string, data models.UserInvitationTemplateData) error {
+func (e *EmailService) SendUserInvitation(ctx context.Context, to string, data models.UserInvitationTemplateData) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	body, err := e.renderTemplate(userInvitationTemplate, data)
 	if err != nil {
 		return fmt.Errorf("failed to render user invitation template: %w", err)
 	}
 
-	return e.send(to, "You're invited to join Retrievion", body)
+	return e.sendContext(ctx, to, "You're invited to join Retrievion", body)
 }
 
 func (e *EmailService) send(to, subject, htmlBody string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), emailSendTimeout)
+	defer cancel()
+
+	return e.sendContext(ctx, to, subject, htmlBody)
+}
+
+func (e *EmailService) sendContext(ctx context.Context, to string, subject string, htmlBody string) error {
 	if e == nil {
 		return fmt.Errorf("email service is not initialized")
 	}
-	addr := fmt.Sprintf("%s:%d", e.host, e.port)
+	if ctx == nil {
+		return fmt.Errorf("SMTP context is nil")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	addr := net.JoinHostPort(e.host, fmt.Sprintf("%d", e.port))
+
+	dialer := net.Dialer{}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("connect to SMTP server: %w", ctxErr)
+		}
+		return fmt.Errorf("connect to SMTP server: %w", err)
+	}
+	defer conn.Close()
+
+	// Closing the connection interrupts SMTP operations when the
+	// context is cancelled, even if it has no deadline.
+	stopCancellation := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+	})
+	defer stopCancellation()
+
+	if deadline, ok := ctx.Deadline(); ok {
+		if err := conn.SetDeadline(deadline); err != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return fmt.Errorf("set SMTP connection deadline: %w", ctxErr)
+			}
+			return fmt.Errorf("set SMTP connection deadline: %w", err)
+		}
+	}
+
+	client, err := smtp.NewClient(conn, e.host)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return fmt.Errorf("create SMTP client: %w", ctxErr)
+		}
+		return fmt.Errorf("create SMTP client: %w", err)
+	}
+	defer client.Close()
+
+	// Upgrade to TLS when the SMTP server supports STARTTLS.
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		tlsConfig := &tls.Config{
+			ServerName: e.host,
+			MinVersion: tls.VersionTLS12,
+		}
+		if err := client.StartTLS(tlsConfig); err != nil {
+			return smtpOperationError(ctx, "start SMTP TLS", err)
+		}
+	}
+
+	if e.auth != nil {
+		if err := client.Auth(e.auth); err != nil {
+			return smtpOperationError(ctx, "authenticate SMTP client", err)
+		}
+	}
+
+	if err := client.Mail(e.username); err != nil {
+		return smtpOperationError(ctx, "set SMTP sender", err)
+	}
+
+	if err := client.Rcpt(to); err != nil {
+		return smtpOperationError(ctx, "set SMTP recipient", err)
+	}
+
+	writer, err := client.Data()
+	if err != nil {
+		return smtpOperationError(ctx, "start SMTP message data", err)
+	}
 
 	headers := fmt.Sprintf(
 		"From: %s\r\nTo: %s\r\nSubject: %s\r\nMIME-Version: 1.0\r\nContent-Type: text/html; charset=UTF-8\r\n\r\n",
-		e.from, to, subject,
+		e.from,
+		to,
+		subject,
 	)
 
-	msg := []byte(headers + htmlBody)
-
-	if err := smtp.SendMail(addr, e.auth, e.username, []string{to}, msg); err != nil {
-		return fmt.Errorf("failed to send email to %s: %w", to, err)
+	if _, err := fmt.Fprintf(writer, "%s%s", headers, htmlBody); err != nil {
+		_ = writer.Close()
+		return smtpOperationError(ctx, "write SMTP message ", err)
 	}
 
+	if err := writer.Close(); err != nil {
+		return smtpOperationError(ctx, "finish SMTP message ", err)
+	}
+
+	// A successful DATA response means the SMTP server accepted the message.
+	// QUIT is session cleanup; its failure must not trigger a message retry.
+	_ = client.Quit()
+
 	return nil
+}
+
+func smtpOperationError(ctx context.Context, operation string, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return fmt.Errorf("%s: %w", operation, ctxErr)
+	}
+
+	// The network deadline can fire just before the context timer
+	// updates ctx.Err(). Normalize that timing window.
+	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {
+		return fmt.Errorf("%s: %w", operation, context.DeadlineExceeded)
+	}
+
+	return fmt.Errorf("%s: %w", operation, err)
 }
 
 type OTPTemplateData struct {

@@ -26,12 +26,18 @@ func (r *RedisClient) SaveToken(ctx context.Context, token *models.OpaqueToken) 
 	if ttl <= 0 {
 		return fmt.Errorf("token already expired")
 	}
+
 	if err := r.Store(ctx, tokenKey(token.TokenID), token, ttl); err != nil {
 		return err
 	}
+	if token.IsService {
+		return nil
+	}
+
 	utKey := userTokensKey(token.UserID)
 	r.client.SAdd(ctx, utKey, token.TokenID)
 	r.client.Expire(ctx, utKey, ttl)
+
 	return nil
 }
 

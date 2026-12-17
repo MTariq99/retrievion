@@ -149,3 +149,64 @@ func TestConsumeToken_MarkerTTLMatchesToken(t *testing.T) {
 		t.Fatal("marker should have expired with the token")
 	}
 }
+
+func TestSaveToken_ServiceTokenNotAddedToUserIndex(t *testing.T) {
+	r, _ := newTestRedis(t)
+	ctx := context.Background()
+
+	serviceToken := &models.OpaqueToken{
+		TokenID:   "stok_test",
+		UserID:    uuid.Nil,
+		TenantID:  uuid.New(),
+		TokenType: "service",
+		IsService: true,
+		ExpiresAt: time.Now().Add(30 * time.Minute),
+	}
+
+	if err := r.SaveToken(ctx, serviceToken); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+
+	token, err := r.GetToken(ctx, serviceToken.TokenID)
+	if err != nil {
+		t.Fatalf("GetToken: %v", err)
+	}
+	if !token.IsService {
+		t.Fatal("expected stored token to be a service token")
+	}
+
+	ids, err := r.client.SMembers(ctx, userTokensKey(uuid.Nil)).Result()
+	if err != nil {
+		t.Fatalf("SMembers: %v", err)
+	}
+	for _, id := range ids {
+		if id == serviceToken.TokenID {
+			t.Fatal("service token must not appear in the uuid.Nil user index")
+		}
+	}
+}
+
+func TestSaveToken_UserTokenAddedToUserIndex(t *testing.T) {
+	r, _ := newTestRedis(t)
+	ctx := context.Background()
+	userID := uuid.New()
+
+	token := &models.OpaqueToken{
+		TokenID:   "tok_user_test",
+		UserID:    userID,
+		TokenType: "access",
+		ExpiresAt: time.Now().Add(time.Hour),
+	}
+
+	if err := r.SaveToken(ctx, token); err != nil {
+		t.Fatalf("SaveToken: %v", err)
+	}
+
+	ids, err := r.client.SMembers(ctx, userTokensKey(userID)).Result()
+	if err != nil {
+		t.Fatalf("SMembers: %v", err)
+	}
+	if len(ids) != 1 || ids[0] != token.TokenID {
+		t.Fatalf("expected user token in index, got %v", ids)
+	}
+}

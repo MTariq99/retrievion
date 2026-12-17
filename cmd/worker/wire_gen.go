@@ -61,7 +61,11 @@ func InitializeWorker(db *sql.DB, logger *zap.Logger) (*Workers, func(), error) 
 	service := embedding.NewService(geminiProvider, logger)
 	pipeline := ingestion.NewPipeline(repository, objectstorageStorage, parserRegistry, parentChildChunker, service, logger)
 	worker := ingestion.NewWorker(queue, pipeline, logger)
-	emailService := notifications.NewEmailService(modelsConfig)
+	emailService, err := notifications.NewEmailService(modelsConfig)
+	if err != nil {
+		cleanup()
+		return nil, nil, err
+	}
 	notificationRepository := notifications.NewNotificationRepository(db)
 	invitationWorker := notifications.NewInvitationWorker(rabbitMQQueue, emailService, modelsConfig, logger, notificationRepository)
 	documentRepository := document.NewRepository(db)

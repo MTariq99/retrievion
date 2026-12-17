@@ -3,6 +3,7 @@ package tenants
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -18,23 +19,14 @@ type TenantRepository struct {
 	db *sql.DB
 }
 
-type TenantOutboxTx struct {
-	tx *sql.Tx
-}
-
-func (d *TenantOutboxTx) Commit() error {
-	return d.tx.Commit()
-}
-
-func (d *TenantOutboxTx) Rollback() error {
-	return d.tx.Rollback()
-}
-
 type OutboxMessage struct {
-	ID       string
-	Payload  []byte
-	Attempts int
+	ID         string
+	Payload    []byte
+	Attempts   int
+	ClaimToken uuid.UUID
 }
+
+var ErrOutboxClaimLost = errors.New("outbox claim lost")
 
 func NewTanantRepository(db *sql.DB) *TenantRepository {
 	return &TenantRepository{db: db}
@@ -76,10 +68,10 @@ func (tr *TenantRepository) CreateTenantInvitations(ctx context.Context, tenantI
 
 		if _, err := tx.ExecContext(
 			ctx, `
-			INSERT INTO tenant_invitations
-				(tenant_id, invited_by_user_id, email, role, token_hash, expires_at)
-			VALUES ($1, $2, $3, $4, $5, $6)`,
-			tenantID, invitedBy, inv.Email, inv.Role, inv.TokenHash, expiresAt.UTC(),
+		INSERT INTO tenant_invitations
+			(tenant_id, invited_by_user_id, name, email, role, token_hash, expires_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+			tenantID, invitedBy, inv.Name, inv.Email, inv.Role, inv.TokenHash, expiresAt.UTC(),
 		); err != nil {
 			if errs.IsUniqueViolation(err) {
 				return fmt.Errorf("%s: %w", inv.Email, errs.ErrInvitationAlreadyPending)
@@ -99,79 +91,6 @@ func (tr *TenantRepository) CreateTenantInvitations(ctx context.Context, tenantI
 	}
 
 	return tx.Commit()
-}
-
-func (tr *TenantRepository) BeginOutboxTx(ctx context.Context) (*TenantOutboxTx, error) {
-	tx, err := tr.db.BeginTx(ctx, nil)
-	if err != nil {
-		return nil, fmt.Errorf("begin outbox tx: %w", err)
-	}
-
-	return &TenantOutboxTx{tx: tx}, nil
-}
-
-func (d *TenantOutboxTx) Claim(ctx context.Context, limit int) ([]OutboxMessage, error) {
-	rows, err := d.tx.QueryContext(ctx, `
-		SELECT id, payload, attempts
-		FROM outbox_messages
-		WHERE next_attempt_at <= now()
-		ORDER BY created_at
-		LIMIT $1
-		FOR UPDATE SKIP LOCKED
-	`, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var messages []OutboxMessage
-
-	for rows.Next() {
-		var message OutboxMessage
-
-		if err := rows.Scan(
-			&message.ID,
-			&message.Payload,
-			&message.Attempts,
-		); err != nil {
-			return nil, err
-		}
-
-		messages = append(messages, message)
-	}
-
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	return messages, nil
-}
-
-func (d *TenantOutboxTx) RecordFailure(ctx context.Context, id string, message string, retryAfter time.Duration) error {
-	_, err := d.tx.ExecContext(ctx, `
-		UPDATE outbox_messages
-		SET attempts = attempts + 1,
-		    last_error = $2,
-		    next_attempt_at = now() + $3 * interval '1 second'
-		WHERE id = $1
-	`, id, message, retryAfter.Seconds())
-	if err != nil {
-		return fmt.Errorf("record outbox failure %s: %w", id, err)
-	}
-
-	return nil
-}
-
-func (d *TenantOutboxTx) Delete(ctx context.Context, id string) error {
-	_, err := d.tx.ExecContext(ctx, `
-		DELETE FROM outbox_messages
-		WHERE id = $1
-	`, id)
-	if err != nil {
-		return fmt.Errorf("delete outbox message %s: %w", id, err)
-	}
-
-	return nil
 }
 
 func (tr *TenantRepository) AcceptInvitation(ctx context.Context, userID uuid.UUID, email string, tokenHash []byte) error {
@@ -286,48 +205,64 @@ func (tr *TenantRepository) ResendInvitations(ctx context.Context, tenantID uuid
 	defer tx.Rollback()
 
 	for i, inv := range invites {
-		result, err := tx.ExecContext(
+		var name string
+		var role consts.Role
+
+		err := tx.QueryRowContext(
 			ctx,
 			`
 			UPDATE tenant_invitations
 			SET token_hash = $3,
-			    expires_at = $4,
-			    invited_by_user_id = $5
+				expires_at = $4,
+				invited_by_user_id = $5
 			WHERE tenant_id = $1
-			  AND lower(email) = $2
-			  AND status = $6
-			`,
+			AND lower(email) = $2
+			AND status = $6
+			RETURNING name, role
+    `,
 			tenantID,
 			inv.Email,
 			inv.TokenHash,
 			expiresAt.UTC(),
 			invitedBy,
 			consts.InvitationStatusPending,
-		)
+		).Scan(&name, &role)
+
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%s: %w", inv.Email, errs.ErrInvitationNotFound)
+		}
 		if err != nil {
 			return fmt.Errorf("update invitation for %s: %w", inv.Email, err)
 		}
 
-		affected, err := result.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("check invitation update for %s: %w", inv.Email, err)
-		}
-
-		if affected == 0 {
-			return fmt.Errorf("%s: %w", inv.Email, errs.ErrInvitationNotFound)
-		}
-
 		msg := outbox[i]
+
+		var emailMessage models.InvitationEmailMessage
+		if err := json.Unmarshal(msg.Payload, &emailMessage); err != nil {
+			return fmt.Errorf(
+				"decode resend invitation message for %s: %w",
+				inv.Email,
+				err,
+			)
+		}
+
+		emailMessage.Name = name
+		emailMessage.Role = role
+
+		payload, err := json.Marshal(emailMessage)
+		if err != nil {
+			return fmt.Errorf("encode resend invitation message for %s: %w", inv.Email, err)
+		}
 
 		if _, err := tx.ExecContext(
 			ctx,
 			`
 			INSERT INTO outbox_messages (id, kind, payload)
 			VALUES ($1, $2, $3)
-			`,
+    `,
 			msg.ID,
 			msg.Kind,
-			msg.Payload,
+			payload,
 		); err != nil {
 			return fmt.Errorf("insert outbox message %s: %w", msg.ID, err)
 		}
@@ -335,6 +270,199 @@ func (tr *TenantRepository) ResendInvitations(ctx context.Context, tenantID uuid
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit resend invitations: %w", err)
+	}
+
+	return nil
+}
+
+func (tr *TenantRepository) ClaimOutboxMessages(ctx context.Context, limit int, lease time.Duration) ([]OutboxMessage, error) {
+	if limit <= 0 {
+		return nil, errors.New("outbox claim limit must be positive")
+	}
+	if lease <= 0 {
+		return nil, errors.New("outbox lease must be positive")
+	}
+	claimToken := uuid.New()
+	const claimQuery = `
+    WITH candidates AS (
+        SELECT id
+        FROM outbox_messages
+        WHERE next_attempt_at <= now()
+          AND (locked_until IS NULL OR locked_until <= now())
+        ORDER BY created_at
+        LIMIT $1
+        FOR UPDATE SKIP LOCKED
+    )
+    UPDATE outbox_messages AS o
+    SET claim_token = $2,
+        locked_until = now() + ($3 * interval '1 second')
+    FROM candidates AS c
+    WHERE o.id = c.id
+    RETURNING o.id, o.payload, o.attempts
+`
+	rows, err := tr.db.QueryContext(ctx, claimQuery, limit, claimToken, lease.Seconds())
+	if err != nil {
+		return nil, fmt.Errorf("claim outbox messages: %w", err)
+	}
+	defer rows.Close()
+	var messages []OutboxMessage
+	for rows.Next() {
+		var message OutboxMessage
+		if err := rows.Scan(&message.ID, &message.Payload, &message.Attempts); err != nil {
+			return nil, err
+		}
+		message.ClaimToken = claimToken
+		messages = append(messages, message)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate claimed outbox messages: %w", err)
+	}
+	return messages, nil
+}
+
+func (tr *TenantRepository) AcknowledgeOutboxMessage(ctx context.Context, id string, claimToken uuid.UUID) error {
+	if id == "" {
+		return fmt.Errorf("id is required to acknowledge outbox messages")
+	}
+	if claimToken == uuid.Nil {
+		return fmt.Errorf("claim token is required to acknowledge outbox messages")
+	}
+	deleteOutBoxMsgQuery := `
+	DELETE FROM outbox_messages
+	WHERE id = $1 AND claim_token= $2
+	`
+	result, err := tr.db.ExecContext(ctx, deleteOutBoxMsgQuery, id, claimToken)
+	if err != nil {
+		return fmt.Errorf("acknowledge outbox message %s: %w", id, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected != 1 {
+		return fmt.Errorf("%w: acknowledge message %s", ErrOutboxClaimLost, id)
+	}
+	return nil
+}
+
+func (tr *TenantRepository) RecordOutboxFailure(ctx context.Context, id string, claimToken uuid.UUID, message string, retryAfter time.Duration) error {
+	if id == "" || claimToken == uuid.Nil || retryAfter <= 0 {
+		return errs.ErrMissingRequiredFields
+	}
+
+	const query = `
+        UPDATE outbox_messages
+        SET attempts = attempts + 1,
+            last_error = $3,
+            next_attempt_at = now() + ($4 * interval '1 second'),
+            locked_until = NULL,
+            claim_token = NULL
+        WHERE id = $1
+          AND claim_token = $2
+    `
+
+	result, err := tr.db.ExecContext(
+		ctx,
+		query,
+		id,
+		claimToken,
+		message,
+		retryAfter.Seconds(),
+	)
+	if err != nil {
+		return fmt.Errorf("record outbox failure %s: %w", id, err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check failed outbox message %s: %w", id, err)
+	}
+	if affected != 1 {
+		return fmt.Errorf("%w: record failure for message %s", ErrOutboxClaimLost, id)
+	}
+
+	return nil
+}
+
+func (r *TenantRepository) RenewOutboxLease(ctx context.Context, id string, claimToken uuid.UUID, lease time.Duration) error {
+	if lease <= 0 {
+		return errors.New("outbox lease duration must be positive")
+	}
+
+	const query = `
+		UPDATE outbox_messages
+		SET locked_until = now() + ($3 * interval '1 second')
+		WHERE id = $1
+		  AND claim_token = $2
+		  AND locked_until > now()
+	`
+
+	result, err := r.db.ExecContext(ctx, query, id, claimToken, lease.Seconds())
+	if err != nil {
+		return fmt.Errorf("renew outbox lease: %w", err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check renewed outbox lease: %w", err)
+	}
+
+	if affected != 1 {
+		return ErrOutboxClaimLost
+	}
+
+	return nil
+}
+
+func (r *TenantRepository) RenewOutboxLeases(ctx context.Context, messages []OutboxMessage, lease time.Duration) error {
+	if lease <= 0 {
+		return errors.New("outbox lease duration must be positive")
+	}
+
+	if len(messages) == 0 {
+		return nil
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin outbox lease renewal: %w", err)
+	}
+	defer tx.Rollback()
+
+	for _, item := range messages {
+		result, err := tx.ExecContext(
+			ctx,
+			`
+				UPDATE outbox_messages
+				SET locked_until = now() + ($3 * interval '1 second')
+				WHERE id = $1
+				  AND claim_token = $2
+				  AND locked_until > now()
+			`,
+			item.ID,
+			item.ClaimToken,
+			lease.Seconds(),
+		)
+		if err != nil {
+			return fmt.Errorf("renew outbox lease %s: %w", item.ID, err)
+		}
+
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("check outbox lease %s: %w", item.ID, err)
+		}
+
+		if affected != 1 {
+			return fmt.Errorf(
+				"renew outbox lease %s: %w",
+				item.ID,
+				ErrOutboxClaimLost,
+			)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit outbox lease renewal: %w", err)
 	}
 
 	return nil

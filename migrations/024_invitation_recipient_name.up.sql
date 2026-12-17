@@ -1,0 +1,2 @@
+ALTER TABLE tenant_invitations
+ADD COLUMN name TEXT NOT NULL DEFAULT '';

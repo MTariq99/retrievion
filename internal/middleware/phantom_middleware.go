@@ -127,7 +127,7 @@ func (m *PhantomTokenMiddleware) generateInternalJWT(introspection *models.Intro
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(5 * time.Minute)),
 			IssuedAt:  jwt.NewNumericDate(time.Now()),
 			Issuer:    m.issuer,
-			Subject:   fmt.Sprintf("%d", introspection.UserID),
+			Subject:   introspection.UserID.String(),
 		},
 	}
 

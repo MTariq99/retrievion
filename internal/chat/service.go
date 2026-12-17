@@ -235,9 +235,13 @@ func (s *Service) loadHistory(ctx context.Context, conversationID uuid.UUID) (st
 	if err != nil {
 		return "", err
 	}
-	var lines []string
+	// Don't depend on the repository's ordering: sort oldest -> newest.
+	slices.SortStableFunc(msgs, func(a, b *models.Message) int { return a.CreatedAt.Compare(b.CreatedAt) })
+
+	var lines []string // collected newest -> oldest so the budget keeps the latest turns
 	used := 0
-	for _, m := range msgs {
+	for i := len(msgs) - 1; i >= 0; i-- {
+		m := msgs[i]
 		text := strings.TrimSpace(citationMarker.ReplaceAllString(m.Content, ""))
 		if text == "" {
 			continue
@@ -257,7 +261,7 @@ func (s *Service) loadHistory(ctx context.Context, conversationID uuid.UUID) (st
 		used += n
 		lines = append(lines, line)
 	}
-	slices.Reverse(lines)
+	slices.Reverse(lines) // back to chronological order
 	return strings.Join(lines, "\n"), nil
 }
 

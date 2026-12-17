@@ -102,8 +102,12 @@ func (iw *InvitationWorker) finish(id uuid.UUID, fn func(context.Context, uuid.U
 
 func (iw *InvitationWorker) send(ctx context.Context, m models.InvitationEmailMessage) error {
 	base := strings.TrimRight(iw.cfg.FrontEnd.FrontendURL, "/")
+	name := strings.TrimSpace(m.Name)
+	if name == "" {
+		name = "there"
+	}
 	data := models.UserInvitationTemplateData{
-		Name:          m.Email,
+		Name:          name,
 		Email:         m.Email,
 		Title:         "You're invited to join Retrievion",
 		Message:       "You've been invited to collaborate on Retrievion. Accept your invitation to get started.",
@@ -117,22 +121,8 @@ func (iw *InvitationWorker) send(ctx context.Context, m models.InvitationEmailMe
 		Year:          time.Now().Year(),
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, emailSendTimeout)
 	defer cancel()
 
-	done := make(chan error, 1)
-	go func() {
-		done <- iw.email.SendUserInvitation(data.Email, data)
-	}()
-	select {
-	case err := <-done:
-		if err != nil {
-			iw.logger.Warn("invitation email failed", zap.String("message_id", m.MessageID), zap.Error(err))
-			return err
-		}
-		iw.logger.Info("invitation email sent", zap.String("message_id", m.MessageID), zap.String("to", m.Email))
-		return nil
-	case <-ctx.Done():
-		return fmt.Errorf("send timed out: %w", ctx.Err())
-	}
+	return iw.email.SendUserInvitation(ctx, data.Email, data)
 }

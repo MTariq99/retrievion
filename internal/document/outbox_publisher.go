@@ -58,7 +58,7 @@ func (p *OutboxPublisher) publishBatch(ctx context.Context) error {
 
 	for _, event := range events {
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return err
 		}
 
 		rk, err := routingKeyFor(event.EventType)

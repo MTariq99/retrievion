@@ -73,7 +73,9 @@ func HTTPStatus(err error) int {
 
 		// Sources
 		errors.Is(err, ErrMissingSourceID),
-		errors.Is(err, ErrMissingSyncRunID):
+		errors.Is(err, ErrMissingSyncRunID),
+		errors.Is(err, ErrSourceValidation),
+		errors.Is(err, ErrInvalidURL):
 
 		return http.StatusBadRequest
 
@@ -98,6 +100,7 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrAccountLocked),
 		errors.Is(err, ErrNoTenantMembership),
 		errors.Is(err, ErrSourceForbidden),
+		errors.Is(err, ErrBlockedAddress),
 		errors.Is(err, ErrTenantAccessDenied):
 
 		return http.StatusForbidden
@@ -144,6 +147,7 @@ func HTTPStatus(err error) int {
 		errors.Is(err, ErrDocumentInaccessible),
 		errors.Is(err, ErrNotHTML),
 		errors.Is(err, ErrNoContent),
+		errors.Is(err, ErrDocumentCorrupt),
 		errors.Is(err, ErrChunkingFailed):
 
 		return http.StatusUnprocessableEntity

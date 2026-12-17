@@ -35,6 +35,7 @@ type PendingInvite struct {
 type InvitationEmailMessage struct {
 	MessageID     string      `json:"message_id"`
 	TenantID      uuid.UUID   `json:"tenant_id"`
+	Name          string      `json:"name"`
 	Email         string      `json:"email"`
 	Role          consts.Role `json:"role"`
 	WorkspaceName string      `json:"workspace_name"`

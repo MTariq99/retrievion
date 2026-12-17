@@ -10,6 +10,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
+	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/conversation"
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/internal/response"
@@ -186,6 +187,12 @@ func (h *Handler) StreamChat(c *gin.Context) {
 		errs.HandlerError(c, errs.ErrInvalidRequest)
 		return
 	}
+	pathID, err := uuid.Parse(c.Param("id"))
+	if err != nil || (req.ConversationID != uuid.Nil && req.ConversationID != pathID) {
+		errs.HandlerError(c, errs.ErrInvalidRequest)
+		return
+	}
+	req.ConversationID = pathID
 
 	if req.ConversationID == uuid.Nil {
 		errs.HandlerError(c, errs.ErrInvalidID)
@@ -215,20 +222,12 @@ func (h *Handler) StreamChat(c *gin.Context) {
 			return err
 		}
 
-		_, err = fmt.Fprintf(
-			c.Writer,
-			"event: %s\n",
-			event,
-		)
+		_, err = fmt.Fprintf(c.Writer, "event: %s\n", event)
 		if err != nil {
 			return err
 		}
 
-		_, err = fmt.Fprintf(
-			c.Writer,
-			"data: %s\n\n",
-			payload,
-		)
+		_, err = fmt.Fprintf(c.Writer, "data: %s\n\n", payload)
 		if err != nil {
 			return err
 		}
@@ -247,11 +246,7 @@ func (h *Handler) StreamChat(c *gin.Context) {
 	}
 
 	result, err := h.chatService.StreamChat(
-		ctx,
-		user.UserId,
-		user.TenantID,
-		&req,
-		func(token string) error {
+		ctx, user.UserId, user.TenantID, &req, func(token string) error {
 			return writeEvent("token", gin.H{
 				"text": token,
 			})
@@ -270,5 +265,5 @@ func (h *Handler) StreamChat(c *gin.Context) {
 		}
 	}
 
-	_ = writeEvent("message_complete", result)
+	_ = writeEvent(string(consts.StreamEventDone), result)
 }

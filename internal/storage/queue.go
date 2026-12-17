@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"sync"
+	"sync/atomic"
 
 	"github.com/cockroachdb/errors"
 	"github.com/google/uuid"
@@ -18,12 +19,19 @@ type Queue interface {
 	Consume(ctx context.Context, queueName string, handler func([]byte) error) error
 }
 
+type rabbitPublisher struct {
+	mu      sync.Mutex
+	channel *amqp.Channel
+	returns chan amqp.Return
+}
+
 type RabbitMQQueue struct {
 	conn    *amqp.Connection
 	channel *amqp.Channel
-	pubCh   *amqp.Channel
-	returns chan amqp.Return
-	pubMu   sync.Mutex
+
+	publishers []*rabbitPublisher
+	nextPub    atomic.Uint64
+	closed     atomic.Bool
 }
 
 func NewRabbitMQQueue(config *models.Config) (*RabbitMQQueue, error) {
@@ -31,31 +39,32 @@ func NewRabbitMQQueue(config *models.Config) (*RabbitMQQueue, error) {
 	if err != nil {
 		return nil, fmt.Errorf("connect to rabbitmq: %w", err)
 	}
-
 	ch, err := conn.Channel()
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("create rabbitmq channel: %w", err)
 	}
-
-	pubCh, err := conn.Channel()
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("create rabbitmq publish channel: %w", err)
-
-	}
-	if err := pubCh.Confirm(false); err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("enable publisher confirms: %w", err)
-	}
-	returns := pubCh.NotifyReturn(make(chan amqp.Return, 1))
 	q := &RabbitMQQueue{
 		conn:    conn,
 		channel: ch,
-		pubCh:   pubCh,
-		returns: returns,
 	}
+	for i := 0; i < consts.RabbitMQPublisherChannels; i++ {
+		pubCh, err := conn.Channel()
+		if err != nil {
+			_ = q.Close()
+			return nil, fmt.Errorf("create rabbitmq publisher channel %d: %w", i, err)
+		}
+		if err := pubCh.Confirm(false); err != nil {
+			_ = pubCh.Close()
+			_ = q.Close()
+			return nil, fmt.Errorf("enable publisher confirms on channel %d: %w", i, err)
+		}
+		q.publishers = append(q.publishers, &rabbitPublisher{
+			channel: pubCh,
+			returns: pubCh.NotifyReturn(make(chan amqp.Return, 1)),
+		})
 
+	}
 	if err := q.declareTopology(); err != nil {
 		_ = q.Close()
 		return nil, err
@@ -196,50 +205,170 @@ func (q *RabbitMQQueue) declareInvitationTopology() error {
 	return nil
 }
 
-func (q *RabbitMQQueue) publishConfirmed(ctx context.Context, exchange string, routingKey string, message amqp.Publishing) error {
-	q.pubMu.Lock()
-	defer q.pubMu.Unlock()
+func (q *RabbitMQQueue) publisher() (*rabbitPublisher, error) {
+	if q.closed.Load() {
+		return nil, fmt.Errorf("rabbitmq queue is closed")
+	}
+	if len(q.publishers) == 0 {
+		return nil, fmt.Errorf("rabbitmq publisher pool is empty")
+	}
+	index := (q.nextPub.Add(1) - 1) % uint64(len(q.publishers))
+	return q.publishers[index], nil
+}
 
+func (q *RabbitMQQueue) resetPublisherLocked(p *rabbitPublisher) error {
+	old := p.channel
+	p.channel = nil
+	p.returns = nil
+	if old != nil {
+		_ = old.Close()
+	}
+	if q.closed.Load() {
+		return fmt.Errorf("rabbitmq queue is closed; cannot replace publisher channel")
+	}
+
+	if q.conn == nil || q.conn.IsClosed() {
+		return fmt.Errorf("rabbitmq connection is closed; cannot replace publisher channel")
+	}
+
+	ch, err := q.conn.Channel()
+	if err != nil {
+		return fmt.Errorf("create replacement publisher channel: %w", err)
+	}
+
+	if err := ch.Confirm(false); err != nil {
+		_ = ch.Close()
+		return fmt.Errorf("enable confirms on replacement publisher channel: %w", err)
+	}
+
+	p.channel = ch
+	p.returns = ch.NotifyReturn(make(chan amqp.Return, 1))
+
+	return nil
+}
+
+func (q *RabbitMQQueue) publishConfirmed(ctx context.Context, exchange string, routingKey string, message amqp.Publishing) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	p, err := q.publisher()
+	if err != nil {
+		return err
+	}
+
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	// Close may have started after this publisher was selected.
+	if q.closed.Load() {
+		return fmt.Errorf("rabbitmq queue is closed")
+	}
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	if p.channel == nil || p.returns == nil {
+		if err := q.resetPublisherLocked(p); err != nil {
+			return fmt.Errorf("restore rabbitmq publisher channel: %w", err)
+		}
+	}
+
+	// Discard any stale return notifications before starting a new publish.
 	for {
 		select {
-		case <-q.returns:
-			continue
+		case _, ok := <-p.returns:
+			if !ok {
+				resetErr := q.resetPublisherLocked(p)
+				if resetErr != nil {
+					return fmt.Errorf("publisher return stream closed; reset failed: %w", resetErr)
+				}
+				return fmt.Errorf("publisher return notification stream closed")
+			}
 		default:
 			goto drained
 		}
 	}
 
 drained:
-	conf, err := q.pubCh.PublishWithDeferredConfirmWithContext(
-		ctx,
+	publishCtx, cancel := context.WithTimeout(ctx, consts.RabbitMQPublishTimeout)
+	defer cancel()
+
+	conf, err := p.channel.PublishWithDeferredConfirmWithContext(
+		publishCtx,
 		exchange,
 		routingKey,
-		true, // mandatory: report unroutable messages
-		false,
+		true,  // mandatory
+		false, // immediate
 		message,
 	)
 	if err != nil {
+		resetErr := q.resetPublisherLocked(p)
+		if resetErr != nil {
+			return fmt.Errorf(
+				"publish message to %q: %w; reset publisher channel: %v",
+				routingKey,
+				err,
+				resetErr,
+			)
+		}
 		return fmt.Errorf("publish message to %q: %w", routingKey, err)
 	}
 
-	// Once publishing starts, wait for the broker's confirmation even if
-	// ctx is canceled. Returning early could leave a mandatory-return
-	// notification pending and misattribute it to the next serialized publish.
-	acked := conf.Wait()
-	if !acked {
-		return fmt.Errorf("broker did not ack message %q", message.MessageId)
+	acked, waitErr := conf.WaitContext(publishCtx)
+	if waitErr != nil {
+		// The broker may still send a mandatory return after our context
+		// expires. Retire this channel so that return cannot be attributed
+		// to a later publish.
+		resetErr := q.resetPublisherLocked(p)
+		if resetErr != nil {
+			return fmt.Errorf(
+				"wait for broker confirmation: %w; reset publisher channel: %v",
+				waitErr,
+				resetErr,
+			)
+		}
+		return fmt.Errorf("wait for broker confirmation: %w", waitErr)
 	}
 
 	select {
-	case returned, ok := <-q.returns:
+	case returned, ok := <-p.returns:
 		if !ok {
+			resetErr := q.resetPublisherLocked(p)
+			if resetErr != nil {
+				return fmt.Errorf("publisher return stream closed; reset failed: %w", resetErr)
+			}
 			return fmt.Errorf("rabbitmq return notification channel closed")
 		}
-		if returned.MessageId == message.MessageId {
-			return fmt.Errorf("rabbitmq returned unroutable message %q (reply code %d: %s)", returned.MessageId, returned.ReplyCode, returned.ReplyText)
+
+		if returned.MessageId != message.MessageId {
+			resetErr := q.resetPublisherLocked(p)
+			if resetErr != nil {
+				return fmt.Errorf(
+					"unexpected returned message %q; reset publisher channel: %v",
+					returned.MessageId,
+					resetErr,
+				)
+			}
+			return fmt.Errorf(
+				"unexpected returned message %q while publishing %q",
+				returned.MessageId,
+				message.MessageId,
+			)
 		}
-		return fmt.Errorf("unexpected returned message %q while publishing %q", returned.MessageId, message.MessageId)
+
+		return fmt.Errorf(
+			"rabbitmq returned unroutable message %q (reply code %d: %s)",
+			returned.MessageId,
+			returned.ReplyCode,
+			returned.ReplyText,
+		)
 	default:
+	}
+
+	if !acked {
+		return fmt.Errorf("broker negatively acknowledged message %q", message.MessageId)
 	}
 
 	return nil
@@ -466,6 +595,8 @@ func (q *RabbitMQQueue) Consume(ctx context.Context, queueName string, handler f
 }
 
 func (q *RabbitMQQueue) Close() error {
+	q.closed.Store(true)
+
 	var firstErr error
 
 	if q.channel != nil {
@@ -474,10 +605,18 @@ func (q *RabbitMQQueue) Close() error {
 		}
 	}
 
-	if q.pubCh != nil {
-		if err := q.pubCh.Close(); err != nil && firstErr == nil {
-			firstErr = fmt.Errorf("close publisher channel: %w", err)
+	for i, p := range q.publishers {
+		p.mu.Lock()
+
+		if p.channel != nil {
+			if err := p.channel.Close(); err != nil && firstErr == nil {
+				firstErr = fmt.Errorf("close publisher channel %d: %w", i, err)
+			}
+			p.channel = nil
+			p.returns = nil
 		}
+
+		p.mu.Unlock()
 	}
 
 	if q.conn != nil {

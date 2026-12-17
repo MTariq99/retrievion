@@ -116,6 +116,7 @@ func (ts *TenantService) InviteUsers(ctx context.Context, ownerTenantID, userID 
 
 	for i, inv := range invites {
 		rows[i] = models.NewInvitation{
+			Name:      inv.Name,
 			Email:     inv.Email,
 			Role:      inv.Role,
 			TokenHash: inv.Hash,
@@ -124,6 +125,7 @@ func (ts *TenantService) InviteUsers(ctx context.Context, ownerTenantID, userID 
 		msg := models.InvitationEmailMessage{
 			MessageID:     uuid.NewString(),
 			TenantID:      ownerTenantID,
+			Name:          inv.Name,
 			Email:         inv.Email,
 			Role:          inv.Role,
 			WorkspaceName: membership.TenantName,
@@ -246,6 +248,8 @@ func (ts *TenantService) ResendInvitations(ctx context.Context, tenantID uuid.UU
 		msg := models.InvitationEmailMessage{
 			MessageID:     uuid.NewString(),
 			TenantID:      tenantID,
+			Name:          inv.Name,
+			Role:          inv.Role,
 			Email:         inv.Email,
 			WorkspaceName: membership.TenantName,
 			Token:         inv.Token,

@@ -59,7 +59,7 @@ func (r *Repository) FindBySHA256(ctx context.Context, tenantID uuid.UUID, hash 
 			d.id, d.tenant_id, d.name, d.mime_type, d.status, d.created_at, d.updated_at
 		FROM documents d
 		INNER JOIN document_versions dv ON dv.document_id = d.id
-		WHERE d.tenant_id = $1 AND dv.content_hash = $2
+		WHERE d.tenant_id = $1 AND dv.content_hash = $2 AND d.deleted_at IS NULL
 		LIMIT 1
 	`
 
@@ -156,7 +156,7 @@ func (r *Repository) FindByUserID(ctx context.Context, _ uuid.UUID, tenantID uui
 		SELECT
 			d.id, d.tenant_id, d.name, d.mime_type, d.status,
 			d.created_at, d.updated_at,
-			dv.id, dv.document_id, dv.version, dv.created_at
+			dv.id, dv.document_id, dv.version, dv.storage_key, dv.created_at
 		FROM documents d
 		LEFT JOIN document_versions dv ON dv.document_id = d.id
 		WHERE d.tenant_id = $1 AND d.deleted_at IS NULL
@@ -184,6 +184,7 @@ func (r *Repository) FindByUserID(ctx context.Context, _ uuid.UUID, tenantID uui
 			versionID         sql.NullString
 			versionDocumentID sql.NullString
 			versionNumber     sql.NullInt64
+			versionStorageKey sql.NullString
 			versionCreatedAt  sql.NullTime
 		)
 
@@ -198,6 +199,7 @@ func (r *Repository) FindByUserID(ctx context.Context, _ uuid.UUID, tenantID uui
 			&versionID,
 			&versionDocumentID,
 			&versionNumber,
+			&versionStorageKey,
 			&versionCreatedAt,
 		); err != nil {
 			return nil, errs.RepositoryError(err)
@@ -224,6 +226,7 @@ func (r *Repository) FindByUserID(ctx context.Context, _ uuid.UUID, tenantID uui
 			if err != nil {
 				return nil, errs.RepositoryError(err)
 			}
+
 			versionDocUUID, err := uuid.Parse(versionDocumentID.String)
 			if err != nil {
 				return nil, errs.RepositoryError(err)
@@ -233,6 +236,7 @@ func (r *Repository) FindByUserID(ctx context.Context, _ uuid.UUID, tenantID uui
 				ID:         versionUUID,
 				DocumentID: versionDocUUID,
 				Version:    int(versionNumber.Int64),
+				StorageKey: versionStorageKey.String,
 				CreatedAt:  versionCreatedAt.Time,
 			})
 		}
@@ -264,15 +268,14 @@ func (r *Repository) FindDocument(ctx context.Context, tenantID, documentID uuid
 			dv.status,
 			dv.created_at,
 			dv.updated_at
-
 		FROM documents d
 		INNER JOIN document_versions dv
 			ON dv.document_id = d.id
-
-				WHERE d.id = $1
-				AND d.tenant_id = $2
-				AND d.deleted_at IS NULL
-				LIMIT 1
+		WHERE d.id = $1
+			AND d.tenant_id = $2
+			AND d.deleted_at IS NULL
+		ORDER BY dv.version DESC
+		LIMIT 1
 	`
 
 	var document models.Document
