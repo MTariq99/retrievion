@@ -210,3 +210,73 @@ func TestSaveToken_UserTokenAddedToUserIndex(t *testing.T) {
 		t.Fatalf("expected user token in index, got %v", ids)
 	}
 }
+
+func TestSaveToken_DoesNotShortenUserIndexTTL(t *testing.T) {
+	r, mr := newTestRedis(t)
+	ctx := context.Background()
+	userID := uuid.New()
+
+	longToken := &models.OpaqueToken{
+		TokenID:   "tok-long",
+		UserID:    userID,
+		ExpiresAt: time.Now().Add(2 * time.Hour),
+	}
+
+	shortToken := &models.OpaqueToken{
+		TokenID:   "tok-short",
+		UserID:    userID,
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	}
+
+	if err := r.SaveToken(ctx, longToken); err != nil {
+		t.Fatal(err)
+	}
+
+	key := userTokensKey(userID)
+	before := mr.TTL(key)
+
+	if err := r.SaveToken(ctx, shortToken); err != nil {
+		t.Fatal(err)
+	}
+
+	after := mr.TTL(key)
+
+	if after < before {
+		t.Fatalf("user index TTL shortened: before=%v after=%v", before, after)
+	}
+}
+
+func TestSaveToken_ExtendsUserIndexTTL(t *testing.T) {
+	r, mr := newTestRedis(t)
+	ctx := context.Background()
+	userID := uuid.New()
+
+	shortToken := &models.OpaqueToken{
+		TokenID:   "tok-short-first",
+		UserID:    userID,
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	}
+
+	longToken := &models.OpaqueToken{
+		TokenID:   "tok-long-second",
+		UserID:    userID,
+		ExpiresAt: time.Now().Add(2 * time.Hour),
+	}
+
+	if err := r.SaveToken(ctx, shortToken); err != nil {
+		t.Fatal(err)
+	}
+
+	key := userTokensKey(userID)
+	before := mr.TTL(key)
+
+	if err := r.SaveToken(ctx, longToken); err != nil {
+		t.Fatal(err)
+	}
+
+	after := mr.TTL(key)
+
+	if after <= before {
+		t.Fatalf("expected user index TTL to increase: before=%v after=%v", before, after)
+	}
+}

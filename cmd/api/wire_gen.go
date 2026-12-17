@@ -82,7 +82,7 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 		cleanup()
 		return nil, nil, err
 	}
-	retrievalService := retrieval.NewService(vectorRepository, keywordRepository, fusion, reranker)
+	retrievalService := retrieval.NewService(vectorRepository, keywordRepository, fusion, reranker, logger)
 	counter, err := tokenizer.NewCounter(modelsConfig)
 	if err != nil {
 		cleanup2()

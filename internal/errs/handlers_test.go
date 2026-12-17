@@ -2,10 +2,14 @@ package errs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"testing"
+
+	"github.com/go-playground/validator/v10"
 )
 
 func TestHTTPStatus(t *testing.T) {
@@ -75,6 +79,39 @@ func TestHTTPStatus(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			if got := HTTPStatus(tt.err); got != tt.want {
 				t.Errorf("HTTPStatus(%v) = %d, want %d", tt.err, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestHTTPStatus_RequestBindingErrors(t *testing.T) {
+	type request struct {
+		Email string `validate:"required,email"`
+	}
+
+	validate := validator.New()
+	validationErr := validate.Struct(request{})
+
+	var syntaxErr error
+	syntaxErr = &json.SyntaxError{Offset: 1}
+
+	var typeErr error
+	typeErr = &json.UnmarshalTypeError{Value: "string", Type: nil}
+
+	tests := []struct {
+		name string
+		err  error
+	}{
+		{"validation error", validationErr},
+		{"malformed JSON", syntaxErr},
+		{"JSON type mismatch", typeErr},
+		{"empty request body", io.EOF},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := HTTPStatus(tt.err); got != http.StatusBadRequest {
+				t.Errorf("HTTPStatus() = %d, want %d", got, http.StatusBadRequest)
 			}
 		})
 	}

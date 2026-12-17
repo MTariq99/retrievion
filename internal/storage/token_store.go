@@ -21,7 +21,24 @@ func userTokensKey(userID uuid.UUID) string {
 	return fmt.Sprintf("user:%s:tokens", userID)
 }
 
+var addUserTokenScript = redis.NewScript(`
+redis.call('SADD', KEYS[1], ARGV[1])
+
+local currentTTL = redis.call('PTTL', KEYS[1])
+local requestedTTL = tonumber(ARGV[2])
+
+if currentTTL < requestedTTL then
+    redis.call('PEXPIRE', KEYS[1], requestedTTL)
+end
+
+return 1
+`)
+
 func (r *RedisClient) SaveToken(ctx context.Context, token *models.OpaqueToken) error {
+	if token == nil {
+		return fmt.Errorf("save token: token is required")
+	}
+
 	ttl := time.Until(token.ExpiresAt)
 	if ttl <= 0 {
 		return fmt.Errorf("token already expired")
@@ -30,13 +47,25 @@ func (r *RedisClient) SaveToken(ctx context.Context, token *models.OpaqueToken) 
 	if err := r.Store(ctx, tokenKey(token.TokenID), token, ttl); err != nil {
 		return err
 	}
+
 	if token.IsService {
 		return nil
 	}
 
-	utKey := userTokensKey(token.UserID)
-	r.client.SAdd(ctx, utKey, token.TokenID)
-	r.client.Expire(ctx, utKey, ttl)
+	ttlMillis := ttl.Milliseconds()
+	if ttlMillis < 1 {
+		ttlMillis = 1
+	}
+
+	if err := addUserTokenScript.Run(
+		ctx,
+		r.client,
+		[]string{userTokensKey(token.UserID)},
+		token.TokenID,
+		ttlMillis,
+	).Err(); err != nil {
+		return fmt.Errorf("save token in user index: %w", err)
+	}
 
 	return nil
 }

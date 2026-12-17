@@ -2,12 +2,15 @@ package errs
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net/http"
 
 	sentrygin "github.com/getsentry/sentry-go/gin"
 	"github.com/gin-gonic/gin"
+	"github.com/go-playground/validator/v10"
 	"github.com/mtariq99/retrievion/internal/response"
 )
 
@@ -15,6 +18,24 @@ import (
 func HTTPStatus(err error) int {
 	if err == nil {
 		return http.StatusOK
+	}
+	var validationErrors validator.ValidationErrors
+	if errors.As(err, &validationErrors) {
+		return http.StatusBadRequest
+	}
+
+	var syntaxErr *json.SyntaxError
+	if errors.As(err, &syntaxErr) {
+		return http.StatusBadRequest
+	}
+
+	var typeErr *json.UnmarshalTypeError
+	if errors.As(err, &typeErr) {
+		return http.StatusBadRequest
+	}
+
+	if errors.Is(err, io.EOF) {
+		return http.StatusBadRequest
 	}
 
 	switch {

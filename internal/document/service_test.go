@@ -37,6 +37,7 @@ type documentReaderFake struct {
 	findByUserIDCalls int
 	findDocumentCalls int
 	document          *models.Document
+	documents         []*models.Document
 	err               error
 }
 
@@ -45,9 +46,13 @@ func (f *documentReaderFake) FindBySHA256(context.Context, uuid.UUID, string) (*
 	return f.document, f.err
 }
 
-func (f *documentReaderFake) FindByUserID(context.Context, uuid.UUID, uuid.UUID) ([]*models.Document, error) {
+func (f *documentReaderFake) FindByUserID(
+	context.Context,
+	uuid.UUID,
+	uuid.UUID,
+) ([]*models.Document, error) {
 	f.findByUserIDCalls++
-	return nil, f.err
+	return f.documents, f.err
 }
 
 func (f *documentReaderFake) FindDocument(context.Context, uuid.UUID, uuid.UUID) (*models.Document, error) {
@@ -496,6 +501,63 @@ func TestGetDocumentAllowsAuthorizedTenantMember(t *testing.T) {
 	}
 	if deps.reader.findDocumentCalls != 1 {
 		t.Fatalf("document query calls = %d, want 1", deps.reader.findDocumentCalls)
+	}
+}
+
+func TestListDocumentsPopulatesStorageURLs(t *testing.T) {
+	userID := uuid.New()
+	tenantID := uuid.New()
+
+	deps := newTestDocumentService(
+		&models.TenantMember{UserID: userID, TenantID: tenantID},
+		nil,
+	)
+
+	deps.reader.documents = []*models.Document{
+		{
+			ID: uuid.New(),
+			Versions: []*models.DocumentVersion{
+				{
+					ID:         uuid.New(),
+					StorageKey: "documents/test.pdf",
+				},
+				{
+					ID:         uuid.New(),
+					StorageKey: "",
+				},
+				nil,
+			},
+		},
+	}
+
+	documents, err := deps.service.ListDocuments(
+		context.Background(),
+		userID,
+		tenantID,
+	)
+	if err != nil {
+		t.Fatalf("ListDocuments() error = %v", err)
+	}
+
+	if len(documents) != 1 {
+		t.Fatalf("documents count = %d, want 1", len(documents))
+	}
+
+	version := documents[0].Versions[0]
+	if version.StorageURL != "https://example.invalid/document" {
+		t.Errorf(
+			"StorageURL = %q, want %q",
+			version.StorageURL,
+			"https://example.invalid/document",
+		)
+	}
+
+	if documents[0].Versions[1].StorageURL != "" {
+		t.Error("version without StorageKey should not have a StorageURL")
+	}
+
+	if deps.storage.getURLCalls != 1 {
+		t.Errorf("GetURL calls = %d, want 1", deps.storage.getURLCalls)
 	}
 }
 

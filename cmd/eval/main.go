@@ -147,8 +147,7 @@ func run() error {
 		return fmt.Errorf("initialize reranker: %w", err)
 	}
 
-	retrievalService := retrieval.NewService(retrieval.NewVectorRepository(db), retrieval.NewKeywordRepository(db), retrieval.NewFusion(), reranker)
-
+	retrievalService := retrieval.NewService(retrieval.NewVectorRepository(db), retrieval.NewKeywordRepository(db), retrieval.NewFusion(), reranker, logger)
 	promptBuilder := prompt.NewBuilder(counter)
 
 	modelName := strings.TrimSpace(*model)

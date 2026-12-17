@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/bytedance/gopkg/util/logger"
 	"github.com/google/uuid"
 	"go.uber.org/zap"
 
@@ -29,14 +28,20 @@ type Service struct {
 	keywordSearcher KeywordSearcher
 	fusion          ResultFusion
 	reranker        Reranker
+	logger          *zap.Logger
 }
 
-func NewService(vectorSearcher VectorSearcher, keywordSearcher KeywordSearcher, fusion ResultFusion, reranker Reranker) *Service {
+func NewService(vectorSearcher VectorSearcher, keywordSearcher KeywordSearcher, fusion ResultFusion, reranker Reranker, logger *zap.Logger) *Service {
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
 	return &Service{
 		vectorSearcher:  vectorSearcher,
 		keywordSearcher: keywordSearcher,
 		fusion:          fusion,
 		reranker:        reranker,
+		logger:          logger,
 	}
 }
 
@@ -81,7 +86,7 @@ func (s *Service) Retrieve(ctx context.Context, query models.RetrievalQuery) ([]
 
 	rerankedResults, err := s.reranker.Rerank(ctx, query.Query, fusedResults)
 	if err != nil {
-		logger.Warn("rerank failed, using original order", zap.Error(err))
+		s.logger.Warn("rerank failed, using original order", zap.Error(err))
 		rerankedResults = fusedResults
 	}
 
