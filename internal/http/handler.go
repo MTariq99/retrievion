@@ -1,7 +1,6 @@
 package http
 
 import (
-	"errors"
 	"net/http"
 
 	"github.com/gin-gonic/gin"
@@ -12,7 +11,6 @@ import (
 	"github.com/mtariq99/retrievion/internal/chat"
 	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/document"
-	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/internal/middleware"
 	"github.com/mtariq99/retrievion/internal/sources"
 	"github.com/mtariq99/retrievion/internal/tenants"
@@ -46,12 +44,6 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
 	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
-	r.GET("/debug/sentry", func(c *gin.Context) {
-		panic("Sentry integration test")
-	})
-	r.GET("/debug/handler-error", func(c *gin.Context) {
-		errs.HandlerError(c, errors.New("centralized Sentry capture test"))
-	})
 	authRoutes := r.Group("/auth")
 	{
 		authRoutes.POST("/register", h.Auth.CreateUser)

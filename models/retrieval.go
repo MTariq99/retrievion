@@ -30,13 +30,13 @@ type RetrievedChunk struct {
 	ChunkID           uuid.UUID
 	DocumentID        uuid.UUID
 	DocumentVersionID uuid.UUID
-	DocumentName      string
 	Content           string
 	Page              *int
 	Section           *string
 	Score             float64
 	VectorScore       float64
 	KeywordScore      float64
+	DocumentName      string
 }
 
 type Result struct {

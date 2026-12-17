@@ -66,10 +66,11 @@ func (s *Service) Resolve(ctx context.Context, answer string, chunks []models.Re
 		chunk := chunks[chunkIndex]
 
 		citation := models.Citation{
-			Index:      index,
-			DocumentID: chunk.DocumentID,
-			Page:       chunk.Page,
-			Section:    chunk.Section,
+			Index:        index,
+			DocumentID:   chunk.DocumentID,
+			DocumentName: chunk.DocumentName,
+			Page:         chunk.Page,
+			Section:      chunk.Section,
 		}
 
 		citations = append(citations, citation)

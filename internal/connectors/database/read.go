@@ -25,7 +25,7 @@ func (p *PostgresConnector) ReadTable(ctx context.Context, config models.Databas
 	if consume == nil {
 		return fmt.Errorf("database: record consumer is required")
 	}
-	if batchSize > minReadBatchSize || batchSize > maxReadBatchSize {
+	if batchSize < minReadBatchSize || batchSize > maxReadBatchSize {
 		return fmt.Errorf("database: batch size must be between %d and %d", minReadBatchSize, maxReadBatchSize)
 	}
 	db, err := OpenPostgresDB(ctx, config, credentials)

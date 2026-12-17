@@ -105,6 +105,7 @@ func (r *KeywordRepository) Search(ctx context.Context, tenantID uuid.UUID, user
 			dc.id,
 			dc.document_id,
 			dc.document_version_id,
+			d.name,
 			dc.content,
 			dc.page,
 			dc.section,
@@ -113,21 +114,14 @@ func (r *KeywordRepository) Search(ctx context.Context, tenantID uuid.UUID, user
 				plainto_tsquery('english', $1)
 			) AS score
 		FROM document_chunks dc
-		INNER JOIN documents d
-			ON d.id = dc.document_id
-		INNER JOIN document_versions dv
-			ON dv.id = dc.document_version_id
+		INNER JOIN documents d          ON d.id  = dc.document_id
+		INNER JOIN document_versions dv ON dv.id = dc.document_version_id
 		WHERE
 			dc.tenant_id = $2
+			AND dc.embedding IS NOT NULL
 			AND d.deleted_at IS NULL
 			AND dv.status = $4
-			AND to_tsvector(
-				'english',
-				dc.content
-			) @@ plainto_tsquery(
-				'english',
-				$1
-			)
+			AND to_tsvector('english', dc.content) @@ plainto_tsquery('english', $1)
 		ORDER BY score DESC
 		LIMIT $3
 	`
@@ -154,6 +148,7 @@ func (r *KeywordRepository) Search(ctx context.Context, tenantID uuid.UUID, user
 			&chunk.ChunkID,
 			&chunk.DocumentID,
 			&chunk.DocumentVersionID,
+			&chunk.DocumentName,
 			&chunk.Content,
 			&chunk.Page,
 			&chunk.Section,

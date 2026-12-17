@@ -22,29 +22,21 @@ var (
 		[]string{"model", "error_type"}, // "timeout" | "rate_limit" | "invalid_request" | ...
 	)
 
-	TokensInputTotal = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "llm_tokens_input_total",
-			Help: "Cumulative input tokens consumed, labeled by tenant/model.",
-		},
-		[]string{"tenant_id", "model"},
-	)
+	TokensInputTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "llm_tokens_input_total", Help: "Input tokens consumed, by model.",
+	}, []string{"model"})
 
-	TokensOutputTotal = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "llm_tokens_output_total",
-			Help: "Cumulative output tokens generated, labeled by tenant/model.",
-		},
-		[]string{"tenant_id", "model"},
-	)
+	TokensOutputTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "llm_tokens_output_total", Help: "Output tokens generated, by model.",
+	}, []string{"model"})
 
-	CostTotal = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "llm_cost_usd_total",
-			Help: "Cumulative estimated cost in USD, labeled by tenant/model — answers 'which tenant is expensive.'",
-		},
-		[]string{"tenant_id", "model"},
-	)
+	CostTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "llm_cost_usd_total", Help: "Estimated LLM cost in USD, by model.",
+	}, []string{"model"})
+
+	RetrievalQueriesTotal = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "retrieval_queries_total", Help: "Retrieval queries by outcome (hit or empty).",
+	}, []string{"outcome"})
 
 	LLMLatencySeconds = promauto.NewHistogramVec(
 		prometheus.HistogramOpts{
@@ -73,13 +65,6 @@ var (
 		[]string{"strategy"}, // "vector" | "keyword" | "hybrid"
 	)
 
-	RetrievalHitRate = promauto.NewGauge(
-		prometheus.GaugeOpts{
-			Name: "retrieval_hit_rate",
-			Help: "Fraction of queries returning at least one result above threshold — a falling value signals ingestion or threshold problems (Topic 9's failure scenarios).",
-		},
-	)
-
 	EvaluationPassRate = promauto.NewGaugeVec(
 		prometheus.GaugeOpts{
 			Name: "evaluation_pass_rate",
@@ -94,21 +79,5 @@ var (
 			Help: "Average faithfulness score of the latest evaluation run.",
 		},
 		[]string{"dataset_name"},
-	)
-
-	ToolFailureTotal = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "agent_tool_failure_total",
-			Help: "Tool call failures, labeled by tool name — identifies which tool is the weak point in an agent (Topic 11/12).",
-		},
-		[]string{"tool_name"},
-	)
-
-	AgentRunsTotal = promauto.NewCounterVec(
-		prometheus.CounterOpts{
-			Name: "agent_runs_total",
-			Help: "Agent workflow completions, labeled by outcome.",
-		},
-		[]string{"outcome"},
 	)
 )

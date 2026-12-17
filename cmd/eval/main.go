@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -13,6 +14,7 @@ import (
 	contextlogger "github.com/mtariq99/retrievion/pkg/logger"
 	"go.uber.org/zap"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/mtariq99/retrievion/internal/config"
 	"github.com/mtariq99/retrievion/internal/embedding"
@@ -24,9 +26,19 @@ import (
 	"github.com/mtariq99/retrievion/internal/tokenizer"
 )
 
+// gateError marks "the run finished, but quality was below the threshold",
+// as opposed to a crash. main() turns it into exit code 3.
+type gateError struct{ msg string }
+
+func (e *gateError) Error() string { return e.msg }
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintf(os.Stderr, "evaluation failed: %v\n", err)
+		var ge *gateError
+		if errors.As(err, &ge) {
+			os.Exit(3) // quality gate failed (distinct from a crash)
+		}
 		os.Exit(1)
 	}
 }
@@ -39,6 +51,8 @@ func run() error {
 	promptVersion := flag.String("prompt-version", "", "Prompt version label")
 	model := flag.String("model", "", "LLM model label; defaults to configured model")
 	baseline := flag.Bool("baseline", false, "Mark this evaluation run as the baseline")
+	minPassRate := flag.Float64("min-pass-rate", 0, "exit 3 if the pass rate is below this value (0 disables)")
+	maxDrop := flag.Float64("max-pass-rate-drop", -1, "exit 3 if the pass rate falls this far below the latest baseline (negative disables)")
 
 	flag.Parse()
 	if strings.TrimSpace(*dataset) == "" {
@@ -175,10 +189,39 @@ func run() error {
 		return fmt.Errorf("run full evaluation: %w", err)
 	}
 
+	// Quality gates (CI): the run itself succeeded; now check the result.
+	if *minPassRate > 0 && passRate < *minPassRate {
+		return &gateError{fmt.Sprintf("pass rate %.3f is below the minimum %.3f", passRate, *minPassRate)}
+	}
+	if *maxDrop >= 0 {
+		base, ok, err := latestBaselinePassRate(ctx, pool, opts.DatasetName, runID)
+		if err != nil {
+			return fmt.Errorf("load baseline: %w", err)
+		}
+		if ok && passRate < base-*maxDrop {
+			return &gateError{fmt.Sprintf("pass rate %.3f dropped more than %.3f below baseline %.3f", passRate, *maxDrop, base)}
+		}
+	}
+
 	logger.Info(
 		"evaluation completed",
 		zap.String("run_id", runID.String()),
 		zap.Float64("pass_rate", passRate),
 	)
 	return nil
+}
+
+func latestBaselinePassRate(ctx context.Context, pool *pgxpool.Pool, dataset string, exclude uuid.UUID) (float64, bool, error) {
+	var rate *float64
+	err := pool.QueryRow(ctx, `
+		SELECT pass_rate FROM eval_runs
+		WHERE dataset_name = $1 AND is_baseline AND id <> $2 AND pass_rate IS NOT NULL
+		ORDER BY started_at DESC LIMIT 1`, dataset, exclude).Scan(&rate)
+	if errors.Is(err, pgx.ErrNoRows) || (err == nil && rate == nil) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	return *rate, true, nil
 }

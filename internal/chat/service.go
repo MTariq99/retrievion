@@ -3,7 +3,10 @@ package chat
 import (
 	"context"
 	"fmt"
+	"regexp"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"go.uber.org/zap"
@@ -114,11 +117,22 @@ func (s *Service) respond(ctx context.Context, userID, tenantID uuid.UUID, req *
 		return nil, fmt.Errorf("get conversation: %w", err)
 	}
 
+	history, err := s.loadHistory(ctx, req.ConversationID)
+	if err != nil {
+		s.logger.Warn("conversation history unavailable; continuing without it", zap.Error(err))
+		history = ""
+	}
+
 	if _, err := s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleUser, req.Message); err != nil {
 		return nil, fmt.Errorf("save user message: %w", err)
 	}
 
-	embeddings, err := s.embedding.Embed(ctx, []string{query})
+	searchQuery := query
+	if history != "" {
+		searchQuery = s.rewriteQuery(ctx, query, history)
+	}
+
+	embeddings, err := s.embedding.Embed(ctx, []string{searchQuery})
 	if err != nil {
 		return nil, fmt.Errorf("embed query: %w", err)
 	}
@@ -129,16 +143,16 @@ func (s *Service) respond(ctx context.Context, userID, tenantID uuid.UUID, req *
 	results, err := s.retrieval.Retrieve(ctx, models.RetrievalQuery{
 		TenantID:       tenantID,
 		UserID:         userID,
-		Query:          query,
+		Query:          searchQuery,
 		QueryEmbedding: embeddings[0],
 	})
 	if err != nil {
 		return nil, fmt.Errorf("retrieve context: %w", err)
 	}
 
-	contextText := s.buildBoundedContext(conv, query, results)
+	contextText := s.buildBoundedContext(conv, history+"\n"+query, results)
 
-	generateRequest, err := s.prompt.Build(conv, query, contextText)
+	generateRequest, err := s.prompt.BuildWithHistory(conv, history, query, contextText)
 	if err != nil {
 		return nil, fmt.Errorf("build prompt: %w", err)
 	}
@@ -205,4 +219,63 @@ func (s *Service) buildBoundedContext(conv *models.Conversation, query string, r
 	}
 
 	return contextText
+}
+
+const (
+	historyMessageLimit  = 6 // last 3 turns
+	historyTokenBudget   = 1200
+	historyPerMessageMax = 300 // tokens
+)
+
+var citationMarker = regexp.MustCompile(`\s?\[\d+\]`)
+
+// loadHistory returns recent messages, oldest first, within a token budget.
+func (s *Service) loadHistory(ctx context.Context, conversationID uuid.UUID) (string, error) {
+	msgs, err := s.chatReader.GetMessages(ctx, conversationID, historyMessageLimit)
+	if err != nil {
+		return "", err
+	}
+	var lines []string
+	used := 0
+	for _, m := range msgs {
+		text := strings.TrimSpace(citationMarker.ReplaceAllString(m.Content, ""))
+		if text == "" {
+			continue
+		}
+		if r := []rune(text); len(r) > historyPerMessageMax*4 {
+			text = string(r[:historyPerMessageMax*4]) + "…"
+		}
+		label := "User"
+		if m.Role == consts.MessageRoleAssistant {
+			label = "Assistant"
+		}
+		line := label + ": " + text
+		n := s.tokenizer.Count(line)
+		if used+n > historyTokenBudget {
+			break
+		}
+		used += n
+		lines = append(lines, line)
+	}
+	slices.Reverse(lines)
+	return strings.Join(lines, "\n"), nil
+}
+
+func (s *Service) rewriteQuery(ctx context.Context, query, history string) string {
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+
+	resp, err := s.llm.Generate(rctx, s.prompt.RewriteQueryBuilder(query, history))
+	if err != nil {
+		s.logger.Warn("query rewrite failed; using original query", zap.Error(err))
+		return query
+	}
+	candidate := strings.Trim(strings.TrimSpace(resp.Text), "\"`")
+	if i := strings.IndexByte(candidate, '\n'); i >= 0 {
+		candidate = strings.TrimSpace(candidate[:i])
+	}
+	if candidate == "" || len([]rune(candidate)) > 300 {
+		return query
+	}
+	return candidate
 }

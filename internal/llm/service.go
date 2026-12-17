@@ -76,10 +76,14 @@ func (s *Service) Generate(ctx context.Context, gReq models.GenerateRequest) (mo
 		resp, err := s.provider.Generate(callCtx, req)
 		duration := time.Since(start)
 
+		cost := 0.0
 		if err == nil {
-			fmt.Println("err>>>>>>>>>>>>>>>>>>>>>>>>>", err)
-			cost := s.estimateCost(resp.Usage)
-			s.logger.Info("llm generate succeeded", zap.String("model", s.config.LLM.Model), zap.Int("prompt_tokens", resp.Usage.PromptTokens), zap.Int("completion_tokens", resp.Usage.CompletionTokens), zap.Duration("duration", duration), zap.Float64("estimated_cost_usd", cost))
+			cost = s.estimateCost(resp.Usage)
+		}
+		ObserveCall(s.config.LLM.Model, resp.Usage, duration, cost, err)
+
+		if err == nil {
+			s.logger.Info("llm generate succeeded" /* unchanged fields */)
 			return resp, nil
 		}
 
