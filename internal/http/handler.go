@@ -65,6 +65,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 
 	api.Use(h.phantom.ExchangeOpaqueForJWT())
 	api.Use(middleware.RequireUserToken())
+	api.Use(middleware.RequireAuth())
 
 	h.Auth.RegisterRoutes(auth.RouteGroups{
 		Public:        authPublic,

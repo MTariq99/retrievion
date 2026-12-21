@@ -14,6 +14,8 @@ const (
 	ServiceBatchCap             = GeminiMaxBatchSize
 	FaithfulnessThreshold       = 0.7
 	GeminiProvider              = "gemini"
+	MaxTokens                   = 1024
+	Temperature                 = 0.7
 )
 
 // LLM generation retry and timeout policy.
@@ -316,4 +318,15 @@ const (
 	// Uploads read up to 50 MiB and push it to B2 inside the request.
 	UploadReadDeadline  = 2 * time.Minute
 	UploadWriteDeadline = 2 * time.Minute
+)
+
+// ============================================================
+// INGESTION RETRY
+// ============================================================
+
+const (
+	IngestionRetryQueueName      = "ingestion.jobs.retry"
+	IngestionRetryRoutingKey     = "ingestion.jobs.retry"
+	IngestionRetryDelay          = 30 * time.Second
+	IngestionDeliveryMaxAttempts = 5
 )

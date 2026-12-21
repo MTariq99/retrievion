@@ -24,9 +24,24 @@ func NewWorker(queue storage.Queue, pipeline *Pipeline, logger *zap.Logger) *Wor
 }
 
 func (w *Worker) Run(ctx context.Context) error {
-	return w.queue.Consume(ctx, consts.IngestionQueueName, func(msg []byte) error {
-		return w.handle(ctx, msg)
-	})
+	queue, ok := w.queue.(storage.RetryConsumer)
+	if !ok {
+		return fmt.Errorf("queue does not support retry consumption")
+	}
+
+	return queue.ConsumeWithRetry(
+		ctx,
+		storage.RetryOptions{
+			Queue:        consts.IngestionQueueName,
+			Exchange:     consts.IngestionExchangeName,
+			RetryKey:     consts.IngestionRetryRoutingKey,
+			DeadKey:      consts.IngestionDeadLetterRoutingKey,
+			DeadExchange: consts.IngestionDeadLetterExchangeName,
+			MaxAttempts:  consts.IngestionDeliveryMaxAttempts,
+			Concurrency:  1,
+		},
+		w.handle,
+	)
 }
 
 func (w *Worker) handle(ctx context.Context, msg []byte) (err error) {
@@ -40,7 +55,7 @@ func (w *Worker) handle(ctx context.Context, msg []byte) (err error) {
 	job, parseErr := ParseJob(msg)
 	if parseErr != nil {
 		w.logger.Error("invalid ingestion job payload", zap.Error(parseErr))
-		return parseErr
+		return fmt.Errorf("%w: %v", storage.ErrPermanent, parseErr)
 	}
 
 	if procErr := w.pipeline.Process(ctx, job); procErr != nil {

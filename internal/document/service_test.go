@@ -272,7 +272,7 @@ func TestAuthorizeTenant(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			deps := newTestDocumentService(tt.membership, tt.lookupErr)
 
-			err := deps.service.authorizeTenant(context.Background(), tt.userID, tt.tenantID)
+			err := deps.service.authorizeTenantRole(context.Background(), tt.userID, tt.tenantID)
 
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("authorizeTenant() error = %v, want error matching %v", err, tt.wantErr)

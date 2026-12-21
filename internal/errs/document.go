@@ -19,4 +19,6 @@ var (
 	ErrInvalidFilename          = errors.New("invalid file name")
 	ErrDuplicateDocument        = errors.New("duplicate document")
 	ErrDocumentCorrupt          = errors.New("document is corrupt or malformed")
+	ErrJobNotClaimable          = errors.New("job is not claimable")
+	ErrRetryableDelivery        = errors.New("retryable message delivery")
 )

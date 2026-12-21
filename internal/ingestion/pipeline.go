@@ -45,7 +45,10 @@ func (p *Pipeline) Process(ctx context.Context, job models.Job) error {
 
 	attempt, err := p.repo.MarkJobProcessing(ctx, job.JobID)
 	if err != nil {
-		return fmt.Errorf("mark job processing: %w", err)
+		if errors.Is(err, errs.ErrJobNotClaimable) {
+			return nil
+		}
+		return fmt.Errorf("%w: mark job processing: %w", errs.ErrRetryableDelivery, err)
 	}
 
 	job.Attempt = attempt

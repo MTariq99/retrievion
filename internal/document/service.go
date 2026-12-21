@@ -62,7 +62,7 @@ func NewService(b2 objectstorage.Storage, repo *Repository, cfg *models.Config, 
 }
 
 func (s *Service) UploadDocument(ctx context.Context, userID, tenantID uuid.UUID, file *multipart.FileHeader) (*models.UploadResult, error) {
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeTenantRole(ctx, userID, tenantID, consts.RoleOwner, consts.RoleAdmin); err != nil {
 		return nil, err
 	}
 	if file == nil {
@@ -196,7 +196,7 @@ func (s *Service) UploadDocument(ctx context.Context, userID, tenantID uuid.UUID
 }
 
 func (s *Service) ListDocuments(ctx context.Context, userID, tenantID uuid.UUID) ([]*models.Document, error) {
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeTenantRole(ctx, userID, tenantID, consts.RoleOwner, consts.RoleAdmin, consts.RoleMember, consts.RoleViewer); err != nil {
 		return nil, err
 	}
 	if userID == (uuid.UUID{}) {
@@ -234,7 +234,7 @@ func (s *Service) GetDocument(ctx context.Context, userID, tenantID, documentID 
 		return nil, errs.ErrMissingRequiredFields
 	}
 
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeTenantRole(ctx, userID, tenantID, consts.RoleOwner, consts.RoleAdmin, consts.RoleMember, consts.RoleViewer); err != nil {
 		return nil, err
 	}
 
@@ -261,14 +261,14 @@ func (s *Service) DeleteDocument(ctx context.Context, userID, tenantID, document
 		return errs.ErrMissingRequiredFields
 	}
 
-	if err := s.authorizeTenant(ctx, userID, tenantID); err != nil {
+	if err := s.authorizeTenantRole(ctx, userID, tenantID, consts.RoleOwner, consts.RoleAdmin); err != nil {
 		return err
 	}
 
 	return s.documentMutator.DeleteDocument(ctx, tenantID, documentID)
 }
 
-func (s *Service) authorizeTenant(ctx context.Context, userID, tenantID uuid.UUID) error {
+func (s *Service) authorizeTenantRole(ctx context.Context, userID, tenantID uuid.UUID, allowedRoles ...consts.Role) error {
 	if userID == uuid.Nil || tenantID == uuid.Nil {
 		return errs.ErrUnauthorized
 	}
@@ -278,12 +278,21 @@ func (s *Service) authorizeTenant(ctx context.Context, userID, tenantID uuid.UUI
 		if errors.Is(err, errs.ErrNotFound) {
 			return errs.ErrUnauthorized
 		}
+
 		return fmt.Errorf("verify tenant membership: %w", err)
 	}
 
-	if membership == nil || membership.TenantID != tenantID || membership.UserID != userID {
+	if membership == nil ||
+		membership.TenantID != tenantID ||
+		membership.UserID != userID {
 		return errs.ErrUnauthorized
 	}
 
-	return nil
+	for _, role := range allowedRoles {
+		if membership.Role == role {
+			return nil
+		}
+	}
+
+	return errs.ErrForbidden
 }

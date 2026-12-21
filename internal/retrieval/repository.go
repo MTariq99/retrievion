@@ -48,6 +48,12 @@ func (r *VectorRepository) Search(ctx context.Context, tenantID uuid.UUID, userI
 			ON dv.id = dc.document_version_id
 		WHERE
 			dc.tenant_id = $2
+			AND EXISTS (
+				SELECT 1
+				FROM tenant_members tm
+				WHERE tm.tenant_id = $2
+				AND tm.user_id = $5
+			)
 			AND dc.embedding IS NOT NULL
 			AND d.deleted_at IS NULL
 			AND dv.status = $4
@@ -64,6 +70,7 @@ func (r *VectorRepository) Search(ctx context.Context, tenantID uuid.UUID, userI
 		tenantID,
 		limit,
 		consts.DocumentStatusActive,
+		userID,
 	)
 	if err != nil {
 		return nil, err
@@ -118,10 +125,17 @@ func (r *KeywordRepository) Search(ctx context.Context, tenantID uuid.UUID, user
 		INNER JOIN document_versions dv ON dv.id = dc.document_version_id
 		WHERE
 			dc.tenant_id = $2
+			AND EXISTS (
+				SELECT 1
+				FROM tenant_members tm
+				WHERE tm.tenant_id = $2
+				AND tm.user_id = $5
+			)
 			AND dc.embedding IS NOT NULL
 			AND d.deleted_at IS NULL
 			AND dv.status = $4
-			AND to_tsvector('english', dc.content) @@ plainto_tsquery('english', $1)
+			AND to_tsvector('english', dc.content)
+				@@ plainto_tsquery('english', $1)
 		ORDER BY score DESC
 		LIMIT $3
 	`
@@ -133,6 +147,7 @@ func (r *KeywordRepository) Search(ctx context.Context, tenantID uuid.UUID, user
 		tenantID,
 		limit,
 		consts.DocumentStatusActive,
+		userID,
 	)
 	if err != nil {
 		return nil, err

@@ -19,6 +19,10 @@ type Queue interface {
 	Consume(ctx context.Context, queueName string, handler func([]byte) error) error
 }
 
+type RetryConsumer interface {
+	ConsumeWithRetry(ctx context.Context, opts RetryOptions, handler func(context.Context, []byte) error) error
+}
+
 type rabbitPublisher struct {
 	mu      sync.Mutex
 	channel *amqp.Channel
@@ -156,6 +160,28 @@ func (q *RabbitMQQueue) declareTopology() error {
 		nil,
 	); err != nil {
 		return fmt.Errorf("bind main queue: %w", err)
+	}
+
+	// Declare ingestion retry queue.
+	// Messages wait for the TTL, then return to the main ingestion queue.
+	retryQueue, err := q.channel.QueueDeclare(
+		consts.IngestionRetryQueueName,
+		true,
+		false,
+		false,
+		false,
+		amqp.Table{
+			"x-message-ttl":             int32(consts.IngestionRetryDelay.Milliseconds()),
+			"x-dead-letter-exchange":    consts.IngestionExchangeName,
+			"x-dead-letter-routing-key": consts.IngestionRoutingKey,
+		},
+	)
+	if err != nil {
+		return fmt.Errorf("declare ingestion retry queue: %w", err)
+	}
+
+	if err := q.channel.QueueBind(retryQueue.Name, consts.IngestionRetryRoutingKey, consts.IngestionExchangeName, false, nil); err != nil {
+		return fmt.Errorf("bind ingestion retry queue: %w", err)
 	}
 	return q.declareInvitationTopology()
 }
@@ -406,12 +432,13 @@ func (q *RabbitMQQueue) PublishInvitation(ctx context.Context, messageID string,
 var ErrPermanent = errors.New("permanent failure")
 
 type RetryOptions struct {
-	Queue       string
-	Exchange    string
-	RetryKey    string
-	DeadKey     string
-	MaxAttempts int
-	Concurrency int
+	Queue        string
+	Exchange     string
+	RetryKey     string
+	DeadKey      string
+	DeadExchange string
+	MaxAttempts  int
+	Concurrency  int
 }
 
 func (q *RabbitMQQueue) ConsumeWithRetry(ctx context.Context, opts RetryOptions, handler func(ctx context.Context, body []byte) error) error {
@@ -526,9 +553,15 @@ func processWithRetry(ctx context.Context, q *RabbitMQQueue, opts RetryOptions, 
 		}
 	}
 
+	exchange := opts.Exchange
+
+	if key == opts.DeadKey && opts.DeadExchange != "" {
+		exchange = opts.DeadExchange
+	}
+
 	publishErr := q.publishConfirmed(
 		ctx,
-		opts.Exchange,
+		exchange,
 		key,
 		amqp.Publishing{
 			ContentType:  delivery.ContentType,

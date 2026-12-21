@@ -17,6 +17,7 @@ import (
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/internal/storage"
 	"github.com/mtariq99/retrievion/models"
+	"github.com/mtariq99/retrievion/pkg/metrics"
 	"github.com/mtariq99/retrievion/pkg/tracing"
 	"go.opentelemetry.io/otel/attribute"
 	"golang.org/x/time/rate"
@@ -296,13 +297,21 @@ func (e *ProviderError) Retryable() bool {
 }
 
 func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema map[string]interface{}) (result string, retErr error) {
-	ctx, span := tracing.StartSpan(ctx, "llm.generate_structured",
-		attribute.String("llm.provider", "gemini"),
-		attribute.String("llm.model", c.model))
+	ctx, span := tracing.StartSpan(ctx, "llm.generate_structured", attribute.String("llm.provider", "gemini"), attribute.String("llm.model", c.model))
+
+	start := time.Now()
+	var usage models.TokenUsage
+	var finishReason string
+
 	defer func() {
+		duration := time.Since(start)
+		ObserveCallWithoutCost(c.model, usage, duration, retErr)
+		tracing.RecordLLMSpanAttributes(span, c.model, "gemini", usage.PromptTokens, usage.CompletionTokens, duration.Milliseconds(), finishReason)
+
 		if retErr != nil {
 			tracing.RecordSpanFailure(span, retErr, "structured LLM generation failed")
 		}
+
 		span.End()
 	}()
 
@@ -312,7 +321,7 @@ func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema m
 		},
 		GenerationConfig: geminiGenerationConfig{
 			MaxOutputTokens:  2048,
-			Temperature:      0.0, // judgment task: consistency over creativity
+			Temperature:      0.0,
 			ResponseMimeType: "application/json",
 			ResponseSchema:   schema,
 			ThinkingConfig:   c.thinkingConfig(),
@@ -324,11 +333,11 @@ func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema m
 		return "", fmt.Errorf("gemini: marshal request: %w", err)
 	}
 
-	// Non-streaming endpoint with header auth (was: stream URL and no key).
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.GenerateURL, bytes.NewReader(bodyBytes))
 	if err != nil {
 		return "", fmt.Errorf("gemini: create request: %w", err)
 	}
+
 	httpReq.Header.Set("Content-Type", "application/json")
 	httpReq.Header.Set("x-goog-api-key", c.apiKey)
 
@@ -351,11 +360,24 @@ func (c *Client) GenerateStructured(ctx context.Context, prompt string, schema m
 		return "", fmt.Errorf("gemini: decode response: %w", err)
 	}
 
-	if len(gemResp.Candidates) == 0 || len(gemResp.Candidates[0].Content.Parts) == 0 {
+	usage = models.TokenUsage{
+		PromptTokens:     int(gemResp.UsageMetadata.PromptTokenCount),
+		CompletionTokens: int(gemResp.UsageMetadata.CandidatesTokenCount),
+		TotalTokens:      int(gemResp.UsageMetadata.TotalTokenCount),
+	}
+
+	if len(gemResp.Candidates) == 0 {
 		return "", fmt.Errorf("gemini: empty response")
 	}
 
-	return gemResp.Candidates[0].Content.Parts[0].Text, nil
+	candidate := gemResp.Candidates[0]
+	finishReason = ""
+
+	if len(candidate.Content.Parts) == 0 {
+		return "", fmt.Errorf("gemini: empty response")
+	}
+
+	return candidate.Content.Parts[0].Text, nil
 }
 
 var retryAfterPattern = regexp.MustCompile(
@@ -380,7 +402,7 @@ func (c *Client) waitForRequestSlot(ctx context.Context) error {
 
 	if err := c.limiter.Wait(wctx); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
-			return ctxErr // the caller itself was cancelled or timed out
+			return ctxErr
 		}
 		return fmt.Errorf("%w: waited too long for an LLM request slot", errs.ErrLLMRateLimited)
 	}
@@ -415,4 +437,23 @@ func providerErrorFromResponse(resp *http.Response) error {
 	}
 
 	return providerErr
+}
+
+func ObserveCallWithoutCost(model string, usage models.TokenUsage, d time.Duration, err error) {
+	status := "success"
+
+	if err != nil {
+		status = "error"
+		metrics.LLMErrorsTotal.WithLabelValues(model, ErrorType(err)).Inc()
+	}
+
+	metrics.LLMRequestsTotal.WithLabelValues(model, providerName, status).Inc()
+
+	metrics.LLMLatencySeconds.WithLabelValues(model).Observe(d.Seconds())
+
+	if err == nil {
+		metrics.TokensInputTotal.WithLabelValues(model).Add(float64(usage.PromptTokens))
+
+		metrics.TokensOutputTotal.WithLabelValues(model).Add(float64(usage.CompletionTokens))
+	}
 }

@@ -71,7 +71,7 @@ func (r *Repository) MarkJobProcessing(ctx context.Context, jobID uuid.UUID) (in
 	).Scan(&attempt)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return 0, fmt.Errorf("claim ingestion job %s: job does not exist or is not queued", jobID)
+			return 0, fmt.Errorf("claim ingestion job %s: %w", jobID, errs.ErrJobNotClaimable)
 		}
 		return 0, fmt.Errorf("claim ingestion job %s: %w", jobID, err)
 	}

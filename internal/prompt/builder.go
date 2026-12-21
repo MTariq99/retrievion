@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/tokenizer"
 	"github.com/mtariq99/retrievion/models"
 )
@@ -56,7 +57,7 @@ func (b *Builder) BuildWithHistory(conversation *models.Conversation, history, q
 	prompt := fmt.Sprintf("%s\n\nCONVERSATION SUMMARY:\n%s\n%s\nRETRIEVED CONTEXT:\n%s\n\nUSER QUESTION:\n%s\n\nANSWER:",
 		b.systemPrompt, summary, historyBlock, contextText, query)
 
-	return models.GenerateRequest{Prompt: prompt, MaxTokens: 1024, Temperature: 0.7}, nil
+	return models.GenerateRequest{Prompt: prompt, MaxTokens: consts.MaxTokens, Temperature: consts.Temperature}, nil
 }
 
 func (b *Builder) RewriteQueryBuilder(query, history string) models.GenerateRequest {
