@@ -10,8 +10,25 @@ import (
 	"go.uber.org/zap"
 )
 
+// Stream streams a completion for prompt using the configured default limits.
 func (s *Service) Stream(ctx context.Context, prompt string) <-chan models.StreamEvent {
+	return s.StreamRequest(ctx, models.GenerateRequest{
+		Prompt:      prompt,
+		MaxTokens:   s.config.LLM.MaxTokens,
+		Temperature: s.config.LLM.Temperature,
+	})
+}
+
+// StreamRequest streams a completion honouring the request's MaxTokens and
+// Temperature; unset values (MaxTokens <= 0, Temperature < 0) fall back to config.
+func (s *Service) StreamRequest(ctx context.Context, req models.GenerateRequest) <-chan models.StreamEvent {
 	out := make(chan models.StreamEvent)
+	if req.MaxTokens <= 0 {
+		req.MaxTokens = s.config.LLM.MaxTokens
+	}
+	if req.Temperature < 0 {
+		req.Temperature = s.config.LLM.Temperature
+	}
 
 	go func() {
 		defer close(out)
@@ -20,13 +37,8 @@ func (s *Service) Stream(ctx context.Context, prompt string) <-chan models.Strea
 		callCtx, cancel := context.WithTimeout(ctx, consts.LLMStreamCallTimeout)
 		defer cancel()
 
-		req := models.GenerateRequest{
-			Prompt:      prompt,
-			MaxTokens:   s.config.LLM.MaxTokens,
-			Temperature: s.config.LLM.Temperature,
-		}
-
 		var usage models.TokenUsage
+		firstToken := true
 
 		err := s.provider.Stream(callCtx, req, func(ev models.StreamEvent) error {
 			if ev.Usage != nil {
@@ -38,6 +50,11 @@ func (s *Service) Stream(ctx context.Context, prompt string) <-chan models.Strea
 					return fmt.Errorf("provider reported a stream error")
 				}
 				return ev.Err
+			}
+
+			if firstToken && ev.Content != "" {
+				firstToken = false
+				ObserveTTFT(s.config.LLM.Model, time.Since(start))
 			}
 
 			select {

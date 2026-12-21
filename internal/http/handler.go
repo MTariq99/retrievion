@@ -14,6 +14,7 @@ import (
 	"github.com/mtariq99/retrievion/internal/middleware"
 	"github.com/mtariq99/retrievion/internal/sources"
 	"github.com/mtariq99/retrievion/internal/tenants"
+	"github.com/mtariq99/retrievion/models"
 )
 
 type Handler struct {
@@ -24,17 +25,28 @@ type Handler struct {
 	chat           *chat.Handler
 	TenantHandler  *tenants.TenantHandler
 	sourcesHandler *sources.Handler
+	metricsToken   string
 }
 
-func NewHandler(logger *zap.Logger, phantom *middleware.PhantomTokenMiddleware, AuthHandler *auth.Handler, document *document.Handler, chat *chat.Handler, th *tenants.TenantHandler, sourcesHandler *sources.Handler) *Handler {
+func NewHandler(
+	logger *zap.Logger,
+	phantom *middleware.PhantomTokenMiddleware,
+	AuthHandler *auth.Handler,
+	documentHandler *document.Handler,
+	chatHandler *chat.Handler,
+	th *tenants.TenantHandler,
+	sourcesHandler *sources.Handler,
+	cfg *models.Config,
+) *Handler {
 	return &Handler{
 		logger:         logger,
 		phantom:        phantom,
 		Auth:           AuthHandler,
-		document:       document,
-		chat:           chat,
+		document:       documentHandler,
+		chat:           chatHandler,
 		TenantHandler:  th,
 		sourcesHandler: sourcesHandler,
+		metricsToken:   cfg.Observability.MetricsToken,
 	}
 }
 
@@ -43,62 +55,42 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	r.GET("/healthz", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"status": "ok"})
 	})
-	r.GET("/metrics", gin.WrapH(promhttp.Handler()))
-	authRoutes := r.Group("/auth")
-	{
-		authRoutes.POST("/register", h.Auth.CreateUser)
-		authRoutes.POST("/login", h.Auth.Login)
-		authRoutes.POST("/refresh", h.Auth.Refresh)
-		authRoutes.POST("/logout", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken(), h.Auth.Logout)
-		authRoutes.POST("/service/token", h.Auth.IssueServiceToken)
-		authRoutes.POST("/select-tenant", h.Auth.SelectTenant)
-	}
+
+	r.GET("/metrics", middleware.MetricsAccess(h.metricsToken), gin.WrapH(promhttp.Handler()))
+
+	authPublic := r.Group("/auth")
+	authLogout := r.Group("/auth", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken())
+
 	api := r.Group("/api/v1")
+
 	api.Use(h.phantom.ExchangeOpaqueForJWT())
 	api.Use(middleware.RequireUserToken())
 
-	documents := api.Group("/documents")
-	{
-		documents.POST("",
-			middleware.WithDeadlines(consts.UploadReadDeadline, consts.UploadWriteDeadline),
-			h.document.UploadDocument)
-		documents.GET("", h.document.ListDocuments)
-		documents.GET("/:id", h.document.GetDocument)
-		documents.DELETE("/:id", h.document.DeleteDocument)
-	}
+	h.Auth.RegisterRoutes(auth.RouteGroups{
+		Public:        authPublic,
+		Logout:        authLogout,
+		Authenticated: api,
+	})
 
-	chats := api.Group("/chat")
-	{
-		chats.POST("/conversations", h.chat.CreateConversation)
-		chats.GET("/conversations/:id", h.chat.GetConversation)
-		chats.POST("/conversations/messages",
-			middleware.WithDeadlines(0, consts.ChatWriteDeadline),
-			h.chat.Chat)
-		chats.POST("/conversations/:id/stream",
-			middleware.WithDeadlines(0, consts.ChatWriteDeadline),
-			h.chat.StreamChat)
-	}
+	documentBase := api.Group("/documents")
+	documentUpload := api.Group("/documents", middleware.WithDeadlines(consts.UploadReadDeadline, consts.UploadWriteDeadline))
+	h.document.RegisterRoutes(document.RouteGroups{
+		Base:   documentBase,
+		Upload: documentUpload,
+	})
 
-	api.GET("/chat/conversations", h.chat.ListConversations)
-	api.DELETE("/chat/conversations/:id", h.chat.DeleteConversation)
-	api.GET("/me", h.Auth.Me)
-	tenantsInvitations := api.Group("/tenants/invitations")
-	{
-		tenantsInvitations.POST("", h.TenantHandler.InviteUsers)
-		tenantsInvitations.POST("/resend", h.TenantHandler.ResendInvitations)
-	}
+	chatBase := api.Group("/chat")
+	chatWrite := api.Group("/chat", middleware.WithDeadlines(0, consts.ChatWriteDeadline))
+	h.chat.RegisterRoutes(chat.RouteGroups{
+		Base:          chatBase,
+		WriteDeadline: chatWrite,
+	})
 
-	sourceRoutes := api.Group("/sources")
-	{
-		sourceRoutes.POST("/web", h.sourcesHandler.CreateWeb)
-		sourceRoutes.POST("/database", h.sourcesHandler.CreateDatabase)
-
-		sourceRoutes.GET("", h.sourcesHandler.List)
-		sourceRoutes.GET("/:id", h.sourcesHandler.Get)
-		sourceRoutes.DELETE("/:id", h.sourcesHandler.Remove)
-		sourceRoutes.POST("/:id/sync", h.sourcesHandler.Sync)
-		sourceRoutes.GET("/:id/runs", h.sourcesHandler.Runs)
-	}
-
-	r.POST("/api/v1/tenants/invitations/accept", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken(), h.TenantHandler.AcceptInvitation)
+	tenantInvitations := api.Group("/tenants/invitations")
+	tenantInvitationAcceptance := r.Group("/api/v1/tenants/invitations", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken())
+	h.TenantHandler.RegisterRoutes(tenants.RouteGroups{
+		Invitations:      tenantInvitations,
+		AcceptInvitation: tenantInvitationAcceptance,
+	})
+	h.sourcesHandler.RegisterRoutes(api.Group("/sources"))
 }

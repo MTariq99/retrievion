@@ -147,9 +147,7 @@ func (c *Client) doGenerate(ctx context.Context, prompt string, maxTokens int, t
 }
 
 func (c *Client) Stream(ctx context.Context, req models.GenerateRequest, callback func(models.StreamEvent) error) (retErr error) {
-	ctx, span := tracing.StartSpan(ctx, "llm.stream",
-		attribute.String("llm.provider", "gemini"),
-		attribute.String("llm.model", c.model))
+	ctx, span := tracing.StartSpan(ctx, "llm.stream", attribute.String("llm.provider", "gemini"), attribute.String("llm.model", c.model))
 	defer func() {
 		if retErr != nil {
 			tracing.RecordSpanFailure(span, retErr, "LLM streaming failed")

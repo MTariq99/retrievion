@@ -123,6 +123,7 @@ type ObservabilityConfig struct {
 	GrafanaAdminPassword string `mapstructure:"GRAFANA_ADMIN_PASSWORD"`
 	SentryDSN            string `mapstructure:"SENTRY_DSN"`
 	DataDogAPIKey        string `mapstructure:"DATADOG_API_KEY"`
+	MetricsToken         string `mapstructure:"METRICS_TOKEN"`
 }
 
 type SMTPConfig struct {

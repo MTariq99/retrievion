@@ -2,9 +2,12 @@ package document
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/internal/response"
 	"github.com/mtariq99/retrievion/models"
@@ -30,8 +33,18 @@ func (h *Handler) UploadDocument(c *gin.Context) {
 		return
 	}
 
+	maxRequestSize := int64(consts.MaxDocumentSize) + (1 << 20)
+
+	c.Request.Body = http.MaxBytesReader(c.Writer, c.Request.Body, maxRequestSize)
+
 	file, err := c.FormFile("document")
 	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			errs.HandlerError(c, errs.ErrFileTooLarge)
+			return
+		}
+
 		errs.HandlerError(c, errs.ErrMissingDocument)
 		return
 	}

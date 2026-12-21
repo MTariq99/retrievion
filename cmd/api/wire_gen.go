@@ -120,7 +120,7 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	}
 	sourcesService := sources.NewService(sourcesRepository, logger, modelsConfig, repository, encryptor)
 	sourcesHandler := sources.NewSourcesHandler(modelsConfig, sourcesService)
-	httpHandler := http.NewHandler(logger, phantomTokenMiddleware, handler, documentHandler, chatHandler, tenantHandler, sourcesHandler)
+	httpHandler := http.NewHandler(logger, phantomTokenMiddleware, handler, documentHandler, chatHandler, tenantHandler, sourcesHandler, modelsConfig)
 	return httpHandler, func() {
 		cleanup2()
 		cleanup()

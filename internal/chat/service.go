@@ -76,7 +76,7 @@ func (s *Service) Chat(ctx context.Context, userID, tenantID uuid.UUID, req *mod
 func (s *Service) StreamChat(ctx context.Context, userID, tenantID uuid.UUID, req *models.ChatRequest, onToken func(string) error) (*models.ChatResponse, error) {
 	return s.respond(ctx, userID, tenantID, req, func(ctx context.Context, gr models.GenerateRequest) (string, error) {
 		var answer strings.Builder
-		for event := range s.llm.Stream(ctx, gr.Prompt) {
+		for event := range s.llm.StreamRequest(ctx, gr) {
 			if event.Err != nil {
 				return "", fmt.Errorf("LLM stream: %w", event.Err)
 			}
