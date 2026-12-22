@@ -10,14 +10,12 @@ import (
 	"strings"
 	"time"
 
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"golang.org/x/crypto/bcrypt"
 
 	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/enums"
 	"github.com/mtariq99/retrievion/internal/errs"
-	"github.com/mtariq99/retrievion/internal/jwtclaims"
 	"github.com/mtariq99/retrievion/models"
 	"github.com/mtariq99/retrievion/utils"
 )
@@ -60,9 +58,6 @@ type Service struct {
 	membership membershipRepo
 	challenges ChallengeStore
 	tokens     tokenIssuer
-
-	jwtSecret []byte
-	jwtTTL    time.Duration
 }
 
 func NewService(repo *Repository, cfg *models.Config, opaqueTokens *OpaqueTokenService, redis ChallengeStore) *Service {
@@ -72,8 +67,6 @@ func NewService(repo *Repository, cfg *models.Config, opaqueTokens *OpaqueTokenS
 		membership: repo,
 		challenges: redis,
 		tokens:     opaqueTokens,
-		jwtSecret:  []byte(cfg.Auth.JWTSecret),
-		jwtTTL:     time.Duration(cfg.Auth.JWTExpirationHours) * time.Hour,
 	}
 }
 
@@ -233,20 +226,6 @@ func (s *Service) startTenantSelection(ctx context.Context, user *models.User, c
 		SelectionToken:     token,
 		SelectionExpiresIn: int64(consts.LoginChallengeTTL.Seconds()),
 	}, nil
-}
-
-func (s *Service) ParseToken(tokenString string) (*jwtclaims.UserClaims, error) {
-	claims := &jwtclaims.UserClaims{}
-	token, err := jwt.ParseWithClaims(tokenString, claims, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, errs.ErrInvalidToken
-		}
-		return s.jwtSecret, nil
-	})
-	if err != nil || !token.Valid {
-		return nil, errs.ErrInvalidToken
-	}
-	return claims, nil
 }
 
 func (s *Service) GetByID(ctx context.Context, userID uuid.UUID) (*models.User, error) {

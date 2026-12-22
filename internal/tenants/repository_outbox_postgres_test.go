@@ -290,18 +290,21 @@ func TestRecordOutboxFailurePostgres(t *testing.T) {
 	var nextAttempt time.Time
 	var lockedUntil sql.NullTime
 	var claimToken uuid.NullUUID
+	var status string
 
 	err = db.QueryRowContext(
 		ctx,
-		`SELECT attempts, last_error, next_attempt_at, locked_until, claim_token
-		 FROM outbox_messages
-		 WHERE id = $1`,
+		`SELECT attempts, last_error, next_attempt_at, locked_until, claim_token, status
+		FROM outbox_messages
+		WHERE id = $1`,
 		ids[0],
-	).Scan(&attempts, &lastError, &nextAttempt, &lockedUntil, &claimToken)
+	).Scan(&attempts, &lastError, &nextAttempt, &lockedUntil, &claimToken, &status)
 	if err != nil {
 		t.Fatalf("read failed message: %v", err)
 	}
-
+	if status != "pending" {
+		t.Errorf("status = %q, want pending", status)
+	}
 	if attempts != 1 {
 		t.Errorf("attempts = %d, want 1", attempts)
 	}
@@ -347,5 +350,113 @@ func TestRecordOutboxFailurePostgres(t *testing.T) {
 	}
 	if retryClaim[0].Attempts != 1 {
 		t.Errorf("retry attempts = %d, want 1", retryClaim[0].Attempts)
+	}
+}
+
+func TestRecordOutboxFailureDeadLettersAfterMaxAttemptsPostgres(t *testing.T) {
+	db, ctx := openOutboxTestDB(t)
+	repo := NewTanantRepository(db)
+
+	ids := insertOutboxFixture(t, db, ctx, 1)
+
+	const failureMessage = "permanent broker failure"
+
+	for attempt := 1; attempt <= maxOutboxAttempts; attempt++ {
+		messages, err := repo.ClaimOutboxMessages(ctx, 1, time.Minute)
+		if err != nil {
+			t.Fatalf("claim attempt %d: %v", attempt, err)
+		}
+
+		if len(messages) != 1 {
+			t.Fatalf(
+				"claim attempt %d returned %d messages, want 1",
+				attempt,
+				len(messages),
+			)
+		}
+
+		if messages[0].Attempts != attempt-1 {
+			t.Fatalf(
+				"attempts before failure %d = %d, want %d",
+				attempt,
+				messages[0].Attempts,
+				attempt-1,
+			)
+		}
+
+		if err := repo.RecordOutboxFailure(
+			ctx,
+			messages[0].ID,
+			messages[0].ClaimToken,
+			failureMessage,
+			time.Second,
+		); err != nil {
+			t.Fatalf("record failure %d: %v", attempt, err)
+		}
+
+		if attempt < maxOutboxAttempts {
+			_, err := db.ExecContext(
+				ctx,
+				`UPDATE outbox_messages
+                 SET next_attempt_at = now() - interval '1 second'
+                 WHERE id = $1`,
+				ids[0],
+			)
+			if err != nil {
+				t.Fatalf("make attempt %d due: %v", attempt+1, err)
+			}
+		}
+	}
+
+	var attempts int
+	var status string
+	var lastError string
+	var lockedUntil sql.NullTime
+	var claimToken uuid.NullUUID
+
+	err := db.QueryRowContext(
+		ctx,
+		`SELECT attempts, status, last_error, locked_until, claim_token
+         FROM outbox_messages
+         WHERE id = $1`,
+		ids[0],
+	).Scan(
+		&attempts,
+		&status,
+		&lastError,
+		&lockedUntil,
+		&claimToken,
+	)
+	if err != nil {
+		t.Fatalf("read dead-lettered message: %v", err)
+	}
+
+	if attempts != maxOutboxAttempts {
+		t.Errorf("attempts = %d, want %d", attempts, maxOutboxAttempts)
+	}
+
+	if status != "dead_lettered" {
+		t.Errorf("status = %q, want dead_lettered", status)
+	}
+
+	if lastError != failureMessage {
+		t.Errorf("last_error = %q, want %q", lastError, failureMessage)
+	}
+
+	if lockedUntil.Valid {
+		t.Error("locked_until should be NULL after dead-lettering")
+	}
+
+	if claimToken.Valid {
+		t.Error("claim_token should be NULL after dead-lettering")
+	}
+
+	messages, err := repo.ClaimOutboxMessages(ctx, 1, time.Minute)
+	if err != nil {
+		t.Fatalf("claim after dead-lettering: %v", err)
+	}
+
+	if len(messages) != 0 {
+		t.Fatalf("claimed %d dead-lettered messages, want 0", len(messages))
 	}
 }

@@ -100,12 +100,6 @@ type RerankerConfig struct {
 }
 
 type AuthConfig struct {
-	JWTSecret          string `mapstructure:"JWT_SECRET"`
-	JWTExpirationHours int    `mapstructure:"JWT_EXPIRATION_HOURS"`
-
-	PublicKey       string `mapstructure:"PUBLIC_KEY"`
-	PrivateKey      string `mapstructure:"PRIVATE_KEY"`
-	Issuer          string `mapstructure:"ISSUER"`
 	AccessTokenTTL  int    `mapstructure:"ACCESS_TOKEN_TTL"`
 	RefreshTokenTTL int    `mapstructure:"REFRESH_TOKEN_TTL"`
 	TokenPrefix     string `mapstructure:"TOKEN_PREFIX"`

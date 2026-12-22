@@ -198,10 +198,11 @@ func HTTPStatus(err error) int {
 
 		return http.StatusBadGateway
 
-	// ---------------------------------------------------------------------
-	// 503 Service Unavailable
-	// ---------------------------------------------------------------------
+		// ---------------------------------------------------------------------
+		// 503 Service Unavailable
+		// ---------------------------------------------------------------------
 	case errors.Is(err, ErrDatabaseUnavailable),
+		errors.Is(err, ErrRedisUnavailable),
 		errors.Is(err, ErrLLMUnavailable),
 		errors.Is(err, ErrEmbeddingUnavailable),
 		errors.Is(err, ErrVectorStoreUnavailable),

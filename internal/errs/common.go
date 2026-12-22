@@ -15,4 +15,5 @@ var (
 
 	ErrMissingRequiredFields = errors.New("missing required fields")
 	ErrIDRequired            = errors.New("id is required")
+	ErrRedisUnavailable      = errors.New("redis unavailable")
 )

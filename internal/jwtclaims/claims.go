@@ -1,7 +1,6 @@
 package jwtclaims
 
 import (
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/google/uuid"
 	"github.com/mtariq99/retrievion/internal/enums"
 )
@@ -16,6 +15,4 @@ type UserClaims struct {
 	UserOpaqueTokenId string         `json:"user_opaque_token_id"`
 	IsService         bool           `json:"is_service"`
 	ClientID          string         `json:"client_id"`
-
-	jwt.RegisteredClaims
 }

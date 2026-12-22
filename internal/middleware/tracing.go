@@ -14,9 +14,14 @@ import (
 func RequestTracing(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requestID := r.Header.Get("X-Request-ID")
-		if requestID == "" {
-			requestID = uuid.New().String()
+
+		parsedID, err := uuid.Parse(requestID)
+		if err != nil || parsedID.String() != requestID {
+			requestID = uuid.NewString()
 		}
+
+		// Ensure downstream middleware sees only the validated ID.
+		r.Header.Set("X-Request-ID", requestID)
 
 		ctx := otel.GetTextMapPropagator().Extract(r.Context(), propagation.HeaderCarrier(r.Header))
 

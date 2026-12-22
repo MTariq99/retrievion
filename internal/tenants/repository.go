@@ -28,6 +28,8 @@ type OutboxMessage struct {
 
 var ErrOutboxClaimLost = errors.New("outbox claim lost")
 
+const maxOutboxAttempts = 10
+
 func NewTanantRepository(db *sql.DB) *TenantRepository {
 	return &TenantRepository{db: db}
 }
@@ -146,13 +148,22 @@ func (tr *TenantRepository) AcceptInvitation(ctx context.Context, userID uuid.UU
 	}
 
 	tenantMemberInsertion := `
-        INSERT INTO tenant_members (tenant_id, user_id, role)
-        VALUES ($1, $2, $3)
-        ON CONFLICT (tenant_id, user_id) DO NOTHING
-    `
-	_, err = tx.ExecContext(ctx, tenantMemberInsertion, tenantID, userID, role)
+    INSERT INTO tenant_members (tenant_id, user_id, role)
+    VALUES ($1, $2, $3)
+    ON CONFLICT (tenant_id, user_id) DO NOTHING
+`
+	result, err := tx.ExecContext(ctx, tenantMemberInsertion, tenantID, userID, role)
 	if err != nil {
 		return fmt.Errorf("create tenant membership: %w", err)
+	}
+
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check tenant membership insertion: %w", err)
+	}
+
+	if affected != 1 {
+		return errs.ErrAlreadyExists
 	}
 
 	updateInvitationStatus := `
@@ -160,7 +171,7 @@ func (tr *TenantRepository) AcceptInvitation(ctx context.Context, userID uuid.UU
 		SET status = $1, accepted_by_user_id = $2
 		WHERE id = $3 AND status = $4
 	`
-	result, err := tx.ExecContext(
+	updateResult, err := tx.ExecContext(
 		ctx, updateInvitationStatus,
 		consts.InvitationStatusAccepted,
 		userID,
@@ -171,12 +182,12 @@ func (tr *TenantRepository) AcceptInvitation(ctx context.Context, userID uuid.UU
 		return fmt.Errorf("mark invitation accepted: %w", err)
 	}
 
-	affected, err := result.RowsAffected()
+	updateAffected, err := updateResult.RowsAffected()
 	if err != nil {
 		return fmt.Errorf("check invitation update: %w", err)
 	}
 
-	if affected != 1 {
+	if updateAffected != 1 {
 		return errs.ErrInvalidInvitationToken
 	}
 
@@ -287,8 +298,9 @@ func (tr *TenantRepository) ClaimOutboxMessages(ctx context.Context, limit int, 
     WITH candidates AS (
         SELECT id
         FROM outbox_messages
-        WHERE next_attempt_at <= now()
-          AND (locked_until IS NULL OR locked_until <= now())
+		WHERE status = 'pending'
+		AND next_attempt_at <= now()
+		AND (locked_until IS NULL OR locked_until <= now())
         ORDER BY created_at
         LIMIT $1
         FOR UPDATE SKIP LOCKED
@@ -351,15 +363,23 @@ func (tr *TenantRepository) RecordOutboxFailure(ctx context.Context, id string, 
 	}
 
 	const query = `
-        UPDATE outbox_messages
-        SET attempts = attempts + 1,
-            last_error = $3,
-            next_attempt_at = now() + ($4 * interval '1 second'),
-            locked_until = NULL,
-            claim_token = NULL
-        WHERE id = $1
-          AND claim_token = $2
-    `
+    UPDATE outbox_messages
+    SET attempts = attempts + 1,
+        status = CASE
+            WHEN attempts + 1 >= $5 THEN 'dead_lettered'
+            ELSE 'pending'
+        END,
+        last_error = $3,
+        next_attempt_at = CASE
+            WHEN attempts + 1 >= $5 THEN next_attempt_at
+            ELSE now() + ($4 * interval '1 second')
+        END,
+        locked_until = NULL,
+        claim_token = NULL
+    WHERE id = $1
+      AND claim_token = $2
+      AND status = 'pending'
+`
 
 	result, err := tr.db.ExecContext(
 		ctx,
@@ -368,6 +388,7 @@ func (tr *TenantRepository) RecordOutboxFailure(ctx context.Context, id string, 
 		claimToken,
 		message,
 		retryAfter.Seconds(),
+		maxOutboxAttempts,
 	)
 	if err != nil {
 		return fmt.Errorf("record outbox failure %s: %w", id, err)

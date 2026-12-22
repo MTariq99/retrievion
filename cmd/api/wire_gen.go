@@ -47,11 +47,7 @@ func InitializeAPI(db *sql.DB, logger *zap.Logger) (*http.Handler, func(), error
 	tokenConfig := auth.NewTokenConfig()
 	repository := auth.NewRepository(db)
 	opaqueTokenService := auth.NewOpaqueTokenService(redisClient, tokenConfig, repository)
-	phantomTokenMiddleware, err := middleware.NewPhantomTokenMiddleware(opaqueTokenService, modelsConfig, logger)
-	if err != nil {
-		cleanup()
-		return nil, nil, err
-	}
+	phantomTokenMiddleware := middleware.NewPhantomTokenMiddleware(opaqueTokenService, logger)
 	service := auth.NewService(repository, modelsConfig, opaqueTokenService, redisClient)
 	serviceClientRepository := auth.NewClientServiceRepository(db)
 	clientService := auth.NewClientService(serviceClientRepository, opaqueTokenService)

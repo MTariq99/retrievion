@@ -2,7 +2,6 @@ package middleware
 
 import (
 	"context"
-	"crypto/ed25519"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -20,14 +19,17 @@ import (
 )
 
 type middlewareTestTokenStore struct {
-	tokens   map[string]*models.OpaqueToken
-	mu       sync.Mutex
-	consumed map[string]time.Time
+	tokens      map[string]*models.OpaqueToken
+	mu          sync.Mutex
+	consumed    map[string]time.Time
+	generations map[uuid.UUID]int64
+	getTokenErr error
 }
 
 func newMiddlewareTestTokenStore(tokens ...*models.OpaqueToken) *middlewareTestTokenStore {
 	store := &middlewareTestTokenStore{
-		tokens: make(map[string]*models.OpaqueToken),
+		tokens:      make(map[string]*models.OpaqueToken),
+		generations: make(map[uuid.UUID]int64),
 	}
 	for _, token := range tokens {
 		copied := *token
@@ -49,6 +51,9 @@ func (s *middlewareTestTokenStore) GetToken(
 	_ context.Context,
 	tokenID string,
 ) (*models.OpaqueToken, error) {
+	if s.getTokenErr != nil {
+		return nil, s.getTokenErr
+	}
 	token, ok := s.tokens[tokenID]
 	if !ok {
 		return nil, errors.New("token not found")
@@ -98,8 +103,9 @@ func (r *middlewareTestMembershipReader) GetMembership(
 		return nil, r.err
 	}
 	if r.membership == nil {
-		return nil, errors.New("membership not found")
+		return nil, errs.ErrNotFound
 	}
+
 	if r.membership.TenantID != tenantID || r.membership.UserID != userID {
 		return nil, errors.New("membership identity mismatch")
 	}
@@ -120,17 +126,14 @@ func runPhantomMiddlewareTest(
 		membership,
 	)
 
-	privateKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	middleware := &PhantomTokenMiddleware{
 		opaqueService: opaqueService,
-		jwtPrivateKey: privateKey,
-		issuer:        "middleware-test",
 		logger:        zap.NewNop(),
 	}
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.Use(middleware.ExchangeOpaqueForJWT())
+	router.Use(middleware.AuthenticateOpaqueToken())
 	router.GET("/", func(c *gin.Context) {
 		c.Status(http.StatusNoContent)
 	})
@@ -200,7 +203,7 @@ func TestPhantomTokenMiddleware_TenantIsolation(t *testing.T) {
 			membership: &middlewareTestMembershipReader{
 				err: errors.New("database unavailable"),
 			},
-			wantStatus:          http.StatusUnauthorized,
+			wantStatus:          http.StatusInternalServerError,
 			wantMembershipCalls: 1,
 		},
 		{
@@ -278,17 +281,14 @@ func runUserRouteMiddlewareTest(
 		membership,
 	)
 
-	privateKey := ed25519.NewKeyFromSeed(make([]byte, ed25519.SeedSize))
 	phantom := &PhantomTokenMiddleware{
 		opaqueService: opaqueService,
-		jwtPrivateKey: privateKey,
-		issuer:        "middleware-test",
 		logger:        zap.NewNop(),
 	}
 
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
-	router.Use(phantom.ExchangeOpaqueForJWT())
+	router.Use(phantom.AuthenticateOpaqueToken())
 	router.Use(RequireUserToken())
 	router.GET("/", func(c *gin.Context) {
 		c.Status(http.StatusNoContent)
@@ -359,12 +359,22 @@ func TestRequireUserToken_AfterPhantomExchange(t *testing.T) {
 	}
 }
 
-func (s *middlewareTestTokenStore) ConsumeToken(ctx context.Context, tokenID string) (*models.OpaqueToken, error) {
+func (s *middlewareTestTokenStore) ConsumeToken(
+	ctx context.Context,
+	tokenID string,
+	userID uuid.UUID,
+) (*models.OpaqueToken, error) {
 	s.mu.Lock() // drop the locking if your stub doesn't have a mutex
 	defer s.mu.Unlock()
 
 	tok, ok := s.tokens[tokenID]
 	if !ok || time.Now().After(tok.ExpiresAt) {
+		return nil, errs.ErrTokenNotFound
+	}
+	if tok.UserID != userID ||
+		tok.Revoked ||
+		tok.IsService ||
+		tok.TokenType != "refresh" {
 		return nil, errs.ErrTokenNotFound
 	}
 	if s.consumed == nil {
@@ -392,4 +402,86 @@ func (s *middlewareTestTokenStore) ConsumedAt(ctx context.Context, tokenID strin
 	defer s.mu.Unlock()
 	t, ok := s.consumed[tokenID]
 	return t, ok, nil
+}
+
+func (s *middlewareTestTokenStore) GetUserTokenGeneration(
+	_ context.Context,
+	userID uuid.UUID,
+) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.generations[userID], nil
+}
+
+func (s *middlewareTestTokenStore) IncrementUserTokenGeneration(
+	_ context.Context,
+	userID uuid.UUID,
+) (int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.generations[userID]++
+	return s.generations[userID], nil
+}
+
+func TestPhantomTokenMiddleware_IntrospectionFailureReturns503(t *testing.T) {
+	token := &models.OpaqueToken{
+		TokenID:   "tok_test",
+		UserID:    uuid.New(),
+		TenantID:  uuid.New(),
+		TokenType: "access",
+		ExpiresAt: time.Now().Add(time.Minute),
+	}
+
+	store := newMiddlewareTestTokenStore(token)
+	store.getTokenErr = errors.New("redis unavailable")
+
+	service := auth.NewOpaqueTokenService(
+		store,
+		auth.NewTokenConfig(),
+		&middlewareTestMembershipReader{},
+	)
+
+	middleware := &PhantomTokenMiddleware{
+		opaqueService: service,
+		logger:        zap.NewNop(),
+	}
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.Use(middleware.AuthenticateOpaqueToken())
+	router.GET("/", func(c *gin.Context) {
+		c.Status(http.StatusNoContent)
+	})
+
+	request := httptest.NewRequest(http.MethodGet, "/", nil)
+	request.Header.Set("Authorization", "Bearer "+token.TokenID)
+	recorder := httptest.NewRecorder()
+
+	router.ServeHTTP(recorder, request)
+
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusServiceUnavailable)
+	}
+}
+
+func TestPhantomTokenMiddleware_InactiveTokenReturns401(t *testing.T) {
+	token := &models.OpaqueToken{
+		TokenID:   "tok_expired",
+		UserID:    uuid.New(),
+		TenantID:  uuid.New(),
+		TokenType: "access",
+		ExpiresAt: time.Now().Add(-time.Minute),
+	}
+
+	status := runPhantomMiddlewareTest(
+		t,
+		token,
+		&middlewareTestMembershipReader{},
+	)
+
+	if status != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want %d", status, http.StatusUnauthorized)
+	}
 }

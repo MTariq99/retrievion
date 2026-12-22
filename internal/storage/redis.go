@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/models"
 	"github.com/redis/go-redis/v9"
 )
@@ -83,7 +84,10 @@ func (r *RedisClient) Load(ctx context.Context, key string) ([]byte, error) {
 		return nil, err
 	}
 	if err != nil {
-		return nil, fmt.Errorf("redis load get [%s]: %w", key, err)
+		return nil, wrapRedisUnavailable(
+			fmt.Sprintf("redis load get [%s]", key),
+			err,
+		)
 	}
 	return data, nil
 }
@@ -120,4 +124,8 @@ func (r *RedisClient) Expire(ctx context.Context, key string, ttl time.Duration)
 		return fmt.Errorf("redis expire [%s]: %w", key, err)
 	}
 	return nil
+}
+
+func wrapRedisUnavailable(operation string, err error) error {
+	return fmt.Errorf("%s: %w: %w", operation, errs.ErrRedisUnavailable, err)
 }

@@ -96,6 +96,9 @@ func main() {
 	defer cleanup()
 
 	r := gin.New()
+	if err := r.SetTrustedProxies(nil); err != nil {
+		logger.Fatal("failed to configure trusted proxies", zap.Error(err))
+	}
 	r.Use(gin.Recovery())
 	r.Use(middleware.Logging(logger))
 	if sentryEnabled {

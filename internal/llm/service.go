@@ -27,7 +27,16 @@ type Service struct {
 }
 
 func NewService(provider Provider, cfg *models.Config, pricing PricePerMillionTokens, logger *zap.Logger) *Service {
-	return &Service{provider: provider, config: cfg, pricing: pricing, logger: logger}
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
+	return &Service{
+		provider: provider,
+		config:   cfg,
+		pricing:  pricing,
+		logger:   logger,
+	}
 }
 
 func (s *Service) Generate(ctx context.Context, gReq models.GenerateRequest) (models.GenerateResponse, error) {
@@ -83,7 +92,15 @@ func (s *Service) Generate(ctx context.Context, gReq models.GenerateRequest) (mo
 		ObserveCall(s.config.LLM.Model, resp.Usage, duration, cost, err)
 
 		if err == nil {
-			s.logger.Info("llm generate succeeded" /* unchanged fields */)
+			s.logger.Info(
+				"llm generate succeeded",
+				zap.String("model", s.config.LLM.Model),
+				zap.Duration("duration", duration),
+				zap.Int("prompt_tokens", resp.Usage.PromptTokens),
+				zap.Int("completion_tokens", resp.Usage.CompletionTokens),
+				zap.Int("total_tokens", resp.Usage.TotalTokens),
+				zap.Float64("estimated_cost", cost),
+			)
 			return resp, nil
 		}
 

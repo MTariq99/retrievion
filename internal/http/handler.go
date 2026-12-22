@@ -59,11 +59,11 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	r.GET("/metrics", middleware.MetricsAccess(h.metricsToken), gin.WrapH(promhttp.Handler()))
 
 	authPublic := r.Group("/auth")
-	authLogout := r.Group("/auth", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken())
+	authLogout := r.Group("/auth", h.phantom.AuthenticateOpaqueTokenWithoutTenant(), middleware.RequireUserToken())
 
 	api := r.Group("/api/v1")
 
-	api.Use(h.phantom.ExchangeOpaqueForJWT())
+	api.Use(h.phantom.AuthenticateOpaqueToken())
 	api.Use(middleware.RequireUserToken())
 	api.Use(middleware.RequireAuth())
 
@@ -88,7 +88,7 @@ func (h *Handler) RegisterRoutes(r *gin.Engine) {
 	})
 
 	tenantInvitations := api.Group("/tenants/invitations")
-	tenantInvitationAcceptance := r.Group("/api/v1/tenants/invitations", h.phantom.ExchangeOpaqueForJWTWithoutTenant(), middleware.RequireUserToken())
+	tenantInvitationAcceptance := r.Group("/api/v1/tenants/invitations", h.phantom.AuthenticateOpaqueTokenWithoutTenant(), middleware.RequireUserToken())
 	h.TenantHandler.RegisterRoutes(tenants.RouteGroups{
 		Invitations:      tenantInvitations,
 		AcceptInvitation: tenantInvitationAcceptance,

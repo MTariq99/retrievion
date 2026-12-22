@@ -82,6 +82,20 @@ func (ts *TenantService) InviteUsers(ctx context.Context, ownerTenantID, userID 
 		}
 
 		email := strings.ToLower(addr.Address)
+		existingUser, err := ts.userReader.FindUserByEmail(ctx, email)
+		if err != nil && !errors.Is(err, errs.ErrNotFound) {
+			return fmt.Errorf("check invitee account: %w", err)
+		}
+
+		if existingUser != nil {
+			existingMembership, err := ts.userReader.GetMembership(ctx, ownerTenantID, existingUser.ID)
+			if err == nil && existingMembership != nil {
+				return errs.ErrInvalidInvitation
+			}
+			if err != nil && !errors.Is(err, errs.ErrNotFound) {
+				return fmt.Errorf("check existing tenant membership: %w", err)
+			}
+		}
 		role := consts.Role(strings.TrimSpace(u.Role))
 
 		switch role {

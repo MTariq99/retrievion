@@ -2,9 +2,7 @@ package middleware
 
 import (
 	"context"
-	"crypto/ed25519"
-	"encoding/base64"
-	"fmt"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -12,42 +10,27 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/gin-gonic/gin"
-	"github.com/golang-jwt/jwt/v4"
 	"github.com/mtariq99/retrievion/internal/auth"
 	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/enums"
-	"github.com/mtariq99/retrievion/internal/jwtclaims"
+	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/internal/response"
-	"github.com/mtariq99/retrievion/models"
 	"go.uber.org/zap"
 )
 
 type PhantomTokenMiddleware struct {
 	opaqueService *auth.OpaqueTokenService
-	jwtPrivateKey ed25519.PrivateKey
-	issuer        string
 	logger        *zap.Logger
 }
 
-func NewPhantomTokenMiddleware(opaqueService *auth.OpaqueTokenService, cfg *models.Config, logger *zap.Logger) (*PhantomTokenMiddleware, error) {
-	privateKeyBytes, err := base64.StdEncoding.DecodeString(cfg.Auth.PrivateKey)
-	if err != nil {
-		return nil, fmt.Errorf("failed to decode private key: %w", err)
-	}
-
-	if len(privateKeyBytes) != ed25519.PrivateKeySize {
-		return nil, fmt.Errorf("invalid private key size")
-	}
-
+func NewPhantomTokenMiddleware(opaqueService *auth.OpaqueTokenService, logger *zap.Logger) *PhantomTokenMiddleware {
 	return &PhantomTokenMiddleware{
 		opaqueService: opaqueService,
-		jwtPrivateKey: ed25519.PrivateKey(privateKeyBytes),
-		issuer:        cfg.Auth.Issuer,
 		logger:        logger,
-	}, nil
+	}
 }
 
-func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWT() gin.HandlerFunc {
+func (m *PhantomTokenMiddleware) AuthenticateOpaqueToken() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authHeader := c.Request.Header.Get("Authorization")
 		if len(authHeader) == 0 {
@@ -56,7 +39,7 @@ func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWT() gin.HandlerFunc {
 		}
 
 		tokenParts := strings.Split(authHeader, " ")
-		if len(tokenParts) != 2 || strings.ToUpper(tokenParts[0]) != "BEARER" {
+		if len(tokenParts) != 2 || strings.ToUpper(tokenParts[0]) != "BEARER" || tokenParts[1] == "" {
 			c.AbortWithStatusJSON(http.StatusUnauthorized, response.ErrResp(http.StatusUnauthorized, "invalid authorization token format"))
 			return
 		}
@@ -67,8 +50,16 @@ func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWT() gin.HandlerFunc {
 		defer cancel()
 
 		introspection, err := m.opaqueService.IntrospectToken(ctx, opaqueToken)
-		if err != nil || !introspection.Active {
-			m.logger.Warn("token introspection failed", zap.Error(err), zap.String("path", c.Request.URL.Path))
+		if err != nil {
+			m.logger.Error("token introspection infrastructure failure", zap.Error(err), zap.String("path", c.Request.URL.Path))
+
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, response.ErrResp(http.StatusServiceUnavailable, "authentication service temporarily unavailable"))
+			return
+		}
+
+		if introspection == nil || !introspection.Active {
+			m.logger.Warn("token is inactive", zap.String("path", c.Request.URL.Path))
+
 			c.AbortWithStatusJSON(http.StatusUnauthorized, response.ErrResp(http.StatusUnauthorized, "invalid or expired token"))
 			return
 		}
@@ -83,25 +74,27 @@ func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWT() gin.HandlerFunc {
 				c.AbortWithStatusJSON(http.StatusUnauthorized, response.ErrResp(http.StatusUnauthorized, "invalid access token"))
 				return
 			}
+
 			if err := m.opaqueService.ValidateUserTenantMembership(ctx, introspection.TenantID, introspection.UserID); err != nil {
-				m.logger.Warn("tenant membership validation failed", zap.Error(err), zap.String("path", c.Request.URL.Path))
-				c.AbortWithStatusJSON(http.StatusUnauthorized, response.ErrResp(http.StatusUnauthorized, "invalid or unauthorized token"))
+				if errors.Is(err, errs.ErrNotFound) {
+					m.logger.Warn("user tenant membership not found", zap.Error(err))
+					c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+						"error": "unauthorized",
+					})
+					return
+				}
+
+				status := errs.HTTPStatus(err)
+
+				m.logger.Error("failed to validate user tenant membership", zap.Error(err), zap.Int("status", status))
+
+				c.AbortWithStatusJSON(status, gin.H{
+					"error": "failed to validate tenant membership",
+				})
 				return
 			}
 		}
 
-		jwtToken, err := m.generateInternalJWT(introspection)
-		if err != nil {
-			m.logger.Warn(
-				"token introspection failed",
-				zap.Error(err),
-				zap.String("path", c.Request.URL.Path),
-			)
-			c.AbortWithStatusJSON(http.StatusInternalServerError, response.ErrResp(http.StatusInternalServerError, "failed to generate internal token"))
-			return
-		}
-
-		c.Request.Header.Set(consts.Authorization, "Bearer "+jwtToken)
 		c.Set(consts.OpaqueTokenID, opaqueToken)
 		c.Set(consts.UserID, introspection.UserID)
 		c.Set(consts.UserEmail, introspection.UserEmail)
@@ -109,33 +102,13 @@ func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWT() gin.HandlerFunc {
 		c.Set(consts.IsService, introspection.IsService)
 		c.Set(consts.ClientID, introspection.ClientID)
 		c.Set(consts.UserRole, enums.UserRole(introspection.UserRole))
+		c.Set(consts.Scopes, introspection.Scopes)
+
 		c.Next()
 	}
 }
 
-func (m *PhantomTokenMiddleware) generateInternalJWT(introspection *models.IntrospectionResponse) (string, error) {
-	claims := jwtclaims.UserClaims{
-		UserId:    introspection.UserID,
-		UserEmail: introspection.UserEmail,
-		UserName:  introspection.UserName,
-		Scopes:    introspection.Scopes,
-		TenantID:  introspection.TenantID,
-		IsService: introspection.IsService,
-		ClientID:  introspection.ClientID,
-		UserRole:  enums.UserRole(introspection.UserRole),
-		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(5 * time.Minute)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
-			Issuer:    m.issuer,
-			Subject:   introspection.UserID.String(),
-		},
-	}
-
-	token := jwt.NewWithClaims(jwt.SigningMethodEdDSA, claims)
-	return token.SignedString(m.jwtPrivateKey)
-}
-
-func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWTWithoutTenant() gin.HandlerFunc {
+func (m *PhantomTokenMiddleware) AuthenticateOpaqueTokenWithoutTenant() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		authHeader := c.Request.Header.Get("Authorization")
 		if len(authHeader) == 0 {
@@ -167,16 +140,6 @@ func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWTWithoutTenant() gin.Handler
 			return
 		}
 
-		jwtToken, err := m.generateInternalJWT(introspection)
-		if err != nil {
-			m.logger.Warn("failed to generate internal token", zap.Error(err), zap.String("path", c.Request.URL.Path))
-
-			c.AbortWithStatusJSON(http.StatusInternalServerError, response.ErrResp(http.StatusInternalServerError, "failed to generate internal token"))
-			return
-		}
-
-		c.Request.Header.Set(consts.Authorization, "Bearer "+jwtToken)
-
 		c.Set(consts.OpaqueTokenID, opaqueToken)
 		c.Set(consts.UserID, introspection.UserID)
 		c.Set(consts.UserEmail, introspection.UserEmail)
@@ -184,6 +147,7 @@ func (m *PhantomTokenMiddleware) ExchangeOpaqueForJWTWithoutTenant() gin.Handler
 		c.Set(consts.IsService, false)
 		c.Set(consts.ClientID, introspection.ClientID)
 		c.Set(consts.UserRole, enums.UserRole(introspection.UserRole))
+		c.Set(consts.Scopes, introspection.Scopes)
 
 		c.Next()
 	}

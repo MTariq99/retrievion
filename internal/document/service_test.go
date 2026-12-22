@@ -584,8 +584,8 @@ func TestListDocumentsPopulatesStorageURLs(t *testing.T) {
 		t.Error("version without StorageKey should not have a StorageURL")
 	}
 
-	if deps.storage.getURLCalls != 1 {
-		t.Errorf("GetURL calls = %d, want 1", deps.storage.getURLCalls)
+	if deps.storage.presignGetURLCalls != 1 {
+		t.Errorf("PresignGetURL calls = %d, want 1", deps.storage.presignGetURLCalls)
 	}
 }
 

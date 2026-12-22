@@ -23,8 +23,10 @@ type OpaqueTokenStore interface {
 	RevokeToken(ctx context.Context, tokenID string) error
 	RevokeAllUserTokens(ctx context.Context, userID uuid.UUID) error
 	ReleaseToken(ctx context.Context, tokenID string) error
-	ConsumeToken(ctx context.Context, tokenID string) (*models.OpaqueToken, error)
+	ConsumeToken(ctx context.Context, tokenID string, userID uuid.UUID) (*models.OpaqueToken, error)
 	ConsumedAt(ctx context.Context, tokenID string) (time.Time, bool, error)
+	GetUserTokenGeneration(ctx context.Context, userID uuid.UUID) (int64, error)
+	IncrementUserTokenGeneration(ctx context.Context, userID uuid.UUID) (int64, error)
 }
 type TenantMembershipReader interface {
 	GetMembership(ctx context.Context, tenantID uuid.UUID, userID uuid.UUID) (*models.TenantMember, error)
@@ -62,25 +64,15 @@ func NewOpaqueTokenService(redis OpaqueTokenStore, config *TokenConfig, membersh
 }
 
 func (s *OpaqueTokenService) GenerateTokenPair(ctx context.Context, user *models.User, tenantID uuid.UUID, clientIP, userAgent string) (*models.TokenPair, error) {
-	accessToken, err := s.generateOpaqueToken(ctx, user, tenantID, "access", s.config.AccessTokenTTL, clientIP, userAgent)
+	generation, err := s.redis.GetUserTokenGeneration(ctx, user.ID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to generate access token: %w", err)
+		return nil, fmt.Errorf("get user token generation: %w", err)
 	}
 
-	refreshToken, err := s.generateOpaqueToken(ctx, user, tenantID, "refresh", s.config.RefreshTokenTTL, clientIP, userAgent)
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate refresh token: %w", err)
-	}
-
-	return &models.TokenPair{
-		AccessToken:  accessToken,
-		RefreshToken: refreshToken,
-		TokenType:    "Bearer",
-		ExpiresIn:    int64(s.config.AccessTokenTTL.Seconds()),
-	}, nil
+	return s.generateTokenPairAtGeneration(ctx, user, tenantID, clientIP, userAgent, generation)
 }
 
-func (s *OpaqueTokenService) generateOpaqueToken(ctx context.Context, user *models.User, tenantID uuid.UUID, tokenType string, ttl time.Duration, clientIP, userAgent string) (string, error) {
+func (s *OpaqueTokenService) generateOpaqueToken(ctx context.Context, user *models.User, tenantID uuid.UUID, tokenType string, ttl time.Duration, clientIP, userAgent string, generation int64) (string, error) {
 	randomBytes := make([]byte, 32)
 	if _, err := rand.Read(randomBytes); err != nil {
 		return "", fmt.Errorf("failed to generate random token: %w", err)
@@ -100,19 +92,20 @@ func (s *OpaqueTokenService) generateOpaqueToken(ctx context.Context, user *mode
 
 	now := time.Now()
 	opaqueToken := &models.OpaqueToken{
-		TokenID:   fullToken,
-		UserID:    user.ID,
-		UserEmail: userEmail,
-		UserName:  user.Name,
-		UserRole:  getUserRole(user),
-		TokenType: tokenType,
-		ExpiresAt: now.Add(ttl),
-		IssuedAt:  now,
-		Scopes:    []string{"read", "write"},
-		ClientIP:  clientIP,
-		UserAgent: userAgent,
-		Revoked:   false,
-		TenantID:  tenantID,
+		TokenID:         fullToken,
+		UserID:          user.ID,
+		UserEmail:       userEmail,
+		UserName:        user.Name,
+		UserRole:        getUserRole(user),
+		TokenType:       tokenType,
+		ExpiresAt:       now.Add(ttl),
+		IssuedAt:        now,
+		Scopes:          []string{"read", "write"},
+		ClientIP:        clientIP,
+		UserAgent:       userAgent,
+		Revoked:         false,
+		TenantID:        tenantID,
+		TokenGeneration: generation,
 	}
 
 	if err := s.redis.SaveToken(ctx, opaqueToken); err != nil {
@@ -124,10 +117,30 @@ func (s *OpaqueTokenService) generateOpaqueToken(ctx context.Context, user *mode
 func (s *OpaqueTokenService) IntrospectToken(ctx context.Context, tokenID string) (*models.IntrospectionResponse, error) {
 	token, err := s.redis.GetToken(ctx, tokenID)
 	if err != nil {
+		if errors.Is(err, errs.ErrTokenNotFound) {
+			return &models.IntrospectionResponse{Active: false}, nil
+		}
 		return &models.IntrospectionResponse{Active: false}, err
 	}
-	if token.Revoked || time.Now().After(token.ExpiresAt) {
-		return &models.IntrospectionResponse{Active: false}, err
+	if token == nil {
+		return &models.IntrospectionResponse{Active: false}, nil
+	}
+
+	if token.Revoked || !time.Now().Before(token.ExpiresAt) {
+		return &models.IntrospectionResponse{Active: false}, nil
+	}
+
+	if !token.IsService {
+		currentGeneration, err := s.redis.GetUserTokenGeneration(ctx, token.UserID)
+		if err != nil {
+			return &models.IntrospectionResponse{Active: false}, fmt.Errorf(
+				"get user token generation during introspection: %w", err,
+			)
+		}
+
+		if token.TokenGeneration != currentGeneration {
+			return &models.IntrospectionResponse{Active: false}, nil
+		}
 	}
 	return &models.IntrospectionResponse{
 		Active:    true,
@@ -147,32 +160,53 @@ func (s *OpaqueTokenService) IntrospectToken(ctx context.Context, tokenID string
 
 func (s *OpaqueTokenService) RefreshAccessToken(ctx context.Context, refreshTokenID, clientIP, userAgent string) (*models.TokenPair, error) {
 	introspection, err := s.IntrospectToken(ctx, refreshTokenID)
-	if err != nil || !introspection.Active {
-		return nil, s.handleReplay(ctx, refreshTokenID)
+	if err != nil {
+		return nil, fmt.Errorf("introspect refresh token: %w", err)
+	}
+
+	if !introspection.Active {
+		return nil, errs.ErrInvalidToken
 	}
 
 	peek, err := s.redis.GetToken(ctx, refreshTokenID)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get refresh token: %w", err)
+		if errors.Is(err, errs.ErrTokenNotFound) {
+			return nil, errs.ErrInvalidToken
+		}
+		return nil, fmt.Errorf("get refresh token: %w", err)
 	}
+
+	if peek == nil {
+		return nil, errs.ErrInvalidToken
+	}
+
 	if peek.TokenType != "refresh" {
-		return nil, fmt.Errorf("token is not a refresh token")
+		return nil, errs.ErrInvalidToken
 	}
+
 	if peek.IsService {
-		return nil, fmt.Errorf("service tokens cannot be refreshed through user refresh flow")
+		return nil, errs.ErrInvalidToken
 	}
-	if err = s.ValidateUserTenantMembership(ctx, peek.TenantID, peek.UserID); err != nil {
+
+	if err := s.ValidateUserTenantMembership(ctx, peek.TenantID, peek.UserID); err != nil {
 		return nil, fmt.Errorf("refresh token tenant membership is invalid: %w", err)
 	}
-	refreshToken, err := s.redis.ConsumeToken(ctx, refreshTokenID)
+
+	refreshToken, err := s.redis.ConsumeToken(ctx, refreshTokenID, peek.UserID)
 	if err != nil {
 		if errors.Is(err, errs.ErrTokenAlreadyConsumed) {
 			return nil, s.handleReplay(ctx, refreshTokenID)
 		}
-		return nil, fmt.Errorf("invalid or expired refresh token")
+
+		if errors.Is(err, errs.ErrTokenNotFound) {
+			return nil, errs.ErrInvalidToken
+		}
+
+		return nil, fmt.Errorf("consume refresh token: %w", err)
 	}
-	if refreshToken.Revoked {
-		return nil, fmt.Errorf("invalid or expired refresh token")
+
+	if refreshToken == nil || refreshToken.Revoked {
+		return nil, errs.ErrInvalidToken
 	}
 
 	user := &models.User{
@@ -182,16 +216,13 @@ func (s *OpaqueTokenService) RefreshAccessToken(ctx context.Context, refreshToke
 		Role:  enums.UserRole(refreshToken.UserRole),
 	}
 
-	tokenPair, err := s.GenerateTokenPair(ctx, user, refreshToken.TenantID, clientIP, userAgent)
+	tokenPair, err := s.generateTokenPairAtGeneration(ctx, user, refreshToken.TenantID, clientIP, userAgent, refreshToken.TokenGeneration)
 	if err != nil {
-		if relErr := s.redis.ReleaseToken(ctx, refreshTokenID); relErr != nil {
-			log.Printf("release refresh token failed: %v", relErr)
-		}
-		return nil, fmt.Errorf("failed to generate token pair: %w", err)
+		return nil, fmt.Errorf("generate token pair: %w", err)
 	}
 
 	if err := s.RevokeToken(ctx, refreshTokenID); err != nil {
-		log.Printf("failed to mark old refresh token revoked (already consumed): %v", err)
+		log.Printf("failed to mark consumed refresh token revoked: %v", err)
 	}
 
 	return tokenPair, nil
@@ -255,24 +286,88 @@ func (s *OpaqueTokenService) ValidateUserTenantMembership(ctx context.Context, t
 }
 
 func classifyReplay(consumedAt, now time.Time, grace time.Duration) consts.ReplayVerdict {
-	if now.Sub(consumedAt) <= grace {
+	elapsed := now.Sub(consumedAt)
+
+	if elapsed >= 0 && elapsed <= grace {
 		return consts.ReplayRetry
 	}
+
 	return consts.ReplayTheft
 }
 
 func (s *OpaqueTokenService) handleReplay(ctx context.Context, tokenID string) error {
 	at, ok, err := s.redis.ConsumedAt(ctx, tokenID)
-	if err != nil || !ok {
-		return fmt.Errorf("invalid or expired refresh token")
+	if err != nil {
+		return fmt.Errorf("check refresh token consumption: %w", err)
 	}
+	if !ok {
+		return errs.ErrInvalidToken
+	}
+
 	if classifyReplay(at, time.Now(), consts.RefreshReuseGrace) == consts.ReplayRetry {
-		return fmt.Errorf("refresh token already used")
+		return errs.ErrInvalidToken
 	}
-	if tok, err := s.redis.GetToken(ctx, tokenID); err == nil {
-		if err := s.redis.RevokeAllUserTokens(ctx, tok.UserID); err != nil {
-			log.Printf("revoke-all after reuse failed for user %s: %v", tok.UserID, err)
-		}
+
+	tok, err := s.redis.GetToken(ctx, tokenID)
+	if err != nil {
+		return fmt.Errorf("get consumed refresh token for replay response: %w", err)
 	}
+	if tok == nil {
+		return fmt.Errorf("consumed refresh token no longer exists")
+	}
+
+	if tok.UserID == uuid.Nil {
+		return fmt.Errorf("consumed refresh token has no user ID")
+	}
+
+	if err := s.redis.RevokeAllUserTokens(ctx, tok.UserID); err != nil {
+		return fmt.Errorf("revoke user tokens after refresh replay: %w", err)
+	}
+
 	return errs.ErrRefreshReuseDetected
+}
+
+func (s *OpaqueTokenService) generateTokenPairAtGeneration(ctx context.Context, user *models.User, tenantID uuid.UUID, clientIP, userAgent string, generation int64) (*models.TokenPair, error) {
+	accessToken, err := s.generateOpaqueToken(
+		ctx,
+		user,
+		tenantID,
+		"access",
+		s.config.AccessTokenTTL,
+		clientIP,
+		userAgent,
+		generation,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("generate access token: %w", err)
+	}
+
+	refreshToken, err := s.generateOpaqueToken(
+		ctx,
+		user,
+		tenantID,
+		"refresh",
+		s.config.RefreshTokenTTL,
+		clientIP,
+		userAgent,
+		generation,
+	)
+	if err != nil {
+		if revokeErr := s.redis.RevokeToken(ctx, accessToken); revokeErr != nil {
+			return nil, fmt.Errorf(
+				"generate refresh token: %w; revoke orphan access token: %v",
+				err,
+				revokeErr,
+			)
+		}
+
+		return nil, fmt.Errorf("generate refresh token: %w", err)
+	}
+
+	return &models.TokenPair{
+		AccessToken:  accessToken,
+		RefreshToken: refreshToken,
+		TokenType:    "Bearer",
+		ExpiresIn:    int64(s.config.AccessTokenTTL.Seconds()),
+	}, nil
 }

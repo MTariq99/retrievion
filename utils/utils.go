@@ -84,6 +84,15 @@ func GetUserClaims(c *gin.Context) (*jwtclaims.UserClaims, bool) {
 	if !ok {
 		return nil, false
 	}
+	scopesVal, exists := c.Get(consts.Scopes)
+	if !exists {
+		return nil, false
+	}
+
+	scopes, ok := scopesVal.([]string)
+	if !ok {
+		return nil, false
+	}
 
 	claims := &jwtclaims.UserClaims{
 		UserId:            userId,
@@ -93,6 +102,7 @@ func GetUserClaims(c *gin.Context) (*jwtclaims.UserClaims, bool) {
 		IsService:         IsService,
 		ClientID:          clientID,
 		UserRole:          userRole,
+		Scopes:            scopes,
 	}
 
 	return claims, true
@@ -151,6 +161,15 @@ func GetUserClaimsWithoutTenant(c *gin.Context) (*jwtclaims.UserClaims, bool) {
 	if !ok {
 		return nil, false
 	}
+	scopesVal, exists := c.Get(consts.Scopes)
+	if !exists {
+		return nil, false
+	}
+
+	scopes, ok := scopesVal.([]string)
+	if !ok {
+		return nil, false
+	}
 
 	claims := &jwtclaims.UserClaims{
 		UserId:            userId,
@@ -159,6 +178,7 @@ func GetUserClaimsWithoutTenant(c *gin.Context) (*jwtclaims.UserClaims, bool) {
 		IsService:         IsService,
 		ClientID:          clientID,
 		UserRole:          userRole,
+		Scopes:            scopes,
 	}
 
 	return claims, true

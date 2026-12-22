@@ -11,13 +11,19 @@ import (
 )
 
 var blockedCIDRs = mustParseCIDRs(
-	"0.0.0.0/8",     // "this" network
-	"100.64.0.0/10", // carrier-grade NAT
-	"192.0.0.0/24",  // IETF protocol assignments
-	"198.18.0.0/15", // benchmarking
-	"240.0.0.0/4",   // reserved
-	"64:ff9b::/96",  // NAT64
-	"fc00::/7",      // IPv6 unique local
+	"0.0.0.0/8",       // "this" network
+	"100.64.0.0/10",   // carrier-grade NAT
+	"192.0.0.0/24",    // IETF protocol assignments
+	"198.18.0.0/15",   // benchmarking
+	"240.0.0.0/4",     // reserved
+	"64:ff9b::/96",    // NAT64
+	"fc00::/7",        // IPv6 unique local
+	"192.0.2.0/24",    // TEST-NET-1
+	"198.51.100.0/24", // TEST-NET-2
+	"203.0.113.0/24",  // TEST-NET-3
+	"192.88.99.0/24",  // Deprecated 6to4 relay
+	"2001:db8::/32",   // IPv6 documentation
+	"64:ff9b:1::/48",  // Local-use NAT64
 )
 
 func mustParseCIDRs(cidrs ...string) []*net.IPNet {

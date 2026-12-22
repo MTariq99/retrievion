@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
 
@@ -120,11 +121,16 @@ func (h *Handler) Refresh(c *gin.Context) {
 
 	pair, err := h.tokenService.RefreshAccessToken(c.Request.Context(), req.RefreshToken, c.ClientIP(), c.Request.UserAgent())
 	if err != nil {
-		c.JSON(http.StatusUnauthorized, response.ErrResp(http.StatusUnauthorized, "invalid or expired refresh token"))
+		if errors.Is(err, errs.ErrInvalidToken) || errors.Is(err, errs.ErrRefreshReuseDetected) {
+			c.JSON(http.StatusUnauthorized, response.ErrResp(http.StatusUnauthorized, "invalid or expired refresh token"))
+			return
+		}
+
+		errs.HandlerError(c, err)
 		return
 	}
 
-	c.JSON(http.StatusOK, pair)
+	response.WriteSuccessResponse(c, "tokens refreshed successfully", pair)
 }
 
 func (h *Handler) Logout(c *gin.Context) {

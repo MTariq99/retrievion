@@ -48,6 +48,7 @@ const (
 	IsService                               = "is_service"
 	ClientID                                = "client_id"
 	UserRole                                = "user_role"
+	Scopes                                  = "scopes"
 	AccessTokenTTL                          = 24 * time.Hour
 	RefreshTokenTTL                         = 7 * 24 * time.Hour
 	TokenPrefix                             = "tok_"

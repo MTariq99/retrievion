@@ -78,7 +78,7 @@ func (f *Fetcher) Fetch(ctx context.Context, raw string) (*WebPage, error) {
 	contentType := resp.Header.Get("Content-Type")
 	mediaType, _, _ := mime.ParseMediaType(contentType)
 	if mediaType != "text/html" && mediaType != "application/xhtml+xml" {
-		return nil, fmt.Errorf("not an html page: %q", mediaType)
+		return nil, fmt.Errorf("%w: %q", errs.ErrNotHTML, mediaType)
 	}
 
 	// The body can only be read once, so read it into memory here and use `body` below.

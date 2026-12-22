@@ -16,7 +16,6 @@ import (
 
 type Queue interface {
 	Publish(ctx context.Context, routingKey string, body []byte) error
-	Consume(ctx context.Context, queueName string, handler func([]byte) error) error
 }
 
 type RetryConsumer interface {
@@ -583,48 +582,6 @@ func processWithRetry(ctx context.Context, q *RabbitMQQueue, opts RetryOptions, 
 	}
 
 	return nil
-}
-
-func (q *RabbitMQQueue) Consume(ctx context.Context, queueName string, handler func([]byte) error) error {
-	deliveries, err := q.channel.Consume(
-		queueName,
-		"",    // consumer tag (auto-generated)
-		false, // auto-ack — false, we ack manually
-		false, // exclusive
-		false, // no-local
-		false, // no-wait
-		nil,   // args
-	)
-	if err != nil {
-		return fmt.Errorf("start consuming: %w", err)
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-
-		case d, ok := <-deliveries:
-			if !ok {
-				return fmt.Errorf("delivery channel closed")
-			}
-
-			if err := handler(d.Body); err != nil {
-				if nackErr := d.Nack(false, false); nackErr != nil {
-					return fmt.Errorf(
-						"nack failed message: %w (handler error: %v)",
-						nackErr,
-						err,
-					)
-				}
-				continue
-			}
-
-			if err := d.Ack(false); err != nil {
-				return fmt.Errorf("ack message: %w", err)
-			}
-		}
-	}
 }
 
 func (q *RabbitMQQueue) Close() error {
