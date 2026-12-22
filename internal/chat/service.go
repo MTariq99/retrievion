@@ -25,6 +25,7 @@ import (
 type chatMutator interface {
 	CreateMessage(ctx context.Context, userID, tenantID, conversationID uuid.UUID, role consts.MessageRole, content string) (*models.Message, error)
 	CreateMessageSources(ctx context.Context, userID, tenantID, messageID uuid.UUID, sources []models.MessageSource) error
+	CreateTurn(ctx context.Context, userID, tenantID, conversationID uuid.UUID, userContent, assistantContent string, sources []models.MessageSource) (*models.Message, error)
 }
 
 type chatReader interface {
@@ -123,10 +124,6 @@ func (s *Service) respond(ctx context.Context, userID, tenantID uuid.UUID, req *
 		history = ""
 	}
 
-	if _, err := s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleUser, req.Message); err != nil {
-		return nil, fmt.Errorf("save user message: %w", err)
-	}
-
 	searchQuery := query
 	if history != "" {
 		searchQuery = s.rewriteQuery(ctx, query, history)
@@ -170,15 +167,9 @@ func (s *Service) respond(ctx context.Context, userID, tenantID uuid.UUID, req *
 		return nil, fmt.Errorf("resolve citations: %w", err)
 	}
 
-	assistantMessage, err := s.chatMutator.CreateMessage(ctx, userID, tenantID, req.ConversationID, consts.MessageRoleAssistant, answer)
+	assistantMessage, err := s.chatMutator.CreateTurn(ctx, userID, tenantID, req.ConversationID, req.Message, answer, messageSources)
 	if err != nil {
-		return nil, fmt.Errorf("save assistant message: %w", err)
-	}
-	for i := range messageSources {
-		messageSources[i].MessageID = assistantMessage.ID
-	}
-	if err := s.chatMutator.CreateMessageSources(ctx, userID, tenantID, assistantMessage.ID, messageSources); err != nil {
-		return nil, fmt.Errorf("save message sources: %w", err)
+		return nil, fmt.Errorf("save chat turn: %w", err)
 	}
 
 	return &models.ChatResponse{

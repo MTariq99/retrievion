@@ -99,9 +99,19 @@ func (r *RedisClient) RevokeAllUserTokens(ctx context.Context, userID uuid.UUID)
 	if err != nil {
 		return fmt.Errorf("redis RevokeAllUserTokens: %w", err)
 	}
+
+	var revokeErrors []error
+
 	for _, id := range tokenIDs {
-		_ = r.RevokeToken(ctx, id)
+		if err := r.RevokeToken(ctx, id); err != nil {
+			revokeErrors = append(revokeErrors, fmt.Errorf("revoke token %s: %w", id, err))
+		}
 	}
+
+	if err := errors.Join(revokeErrors...); err != nil {
+		return fmt.Errorf("redis RevokeAllUserTokens: %w", err)
+	}
+
 	return nil
 }
 

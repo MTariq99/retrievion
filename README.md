@@ -522,13 +522,8 @@ All routes registered in `internal/http/handler.go` (wrapped globally by `middle
 
 New findings from this audit:
 
-* **Parser errors are retried as if transient:** `Pipeline.fail` treats only `errs.ErrPermanent` as permanent, but the PDF and DOCX parsers return `ErrDocumentEmpty` (scanned/image-only PDFs, empty DOCX), `ErrDocumentCorrupt`, `ErrUnsupportedFileType`, and `ErrDocumentTooLarge` without that wrapper. Those uploads are retried up to 5 times with 30s–10m backoff before ending in `failed`.
-* **`/auth/register` has no input validation:** `models.RegisterRequest` has no `binding` tags and `auth.Service.Register` checks nothing, so an empty email, empty password, or empty name is accepted (only the unique index on `lower(email)` limits it). Email is also stored as typed rather than lower-cased.
-* **`RevokeAllUserTokens` swallows errors:** `storage.RedisClient.RevokeAllUserTokens` ignores each `RevokeToken` result (`_ = r.RevokeToken(...)`), so `POST /auth/logout` and refresh-reuse revocation can succeed while some tokens remain valid.
-* **`GenerateStructured` temperature is dropped:** `geminiGenerationConfig.Temperature` is tagged `omitempty`, so the intended `Temperature: 0.0` for the faithfulness judge is never sent and scores are generated at the model's default temperature. This makes evaluation results less reproducible.
-* **Raw errors in the SSE `error` event:** `chat.Handler.StreamChat` writes `err.Error()` to the client. Wrapped provider, database, and embedding errors can reach the client, unlike `errs.HandlerError`, which masks all `>= 500` messages. Because headers are already sent, the HTTP status is `200` regardless.
-* **Failed chats leave orphan user messages:** `chat.Service.respond` persists the user message before retrieval and generation and never rolls it back, so a failed or cancelled turn leaves an unanswered user message that appears in later history.
-* **`StorageURL` is not a usable link:** `document.Service` fills `StorageURL` from `B2.GetURL`, which returns an unsigned `<endpoint>/<bucket>/<key>` URL. That does not work for a private bucket and exposes tenant and document IDs in the key to every tenant member. `PresignGetURL` exists in `pkg/objectstorage` but is not used by any route.
+
+
 * **Service tokens cannot call anything:** `/api/v1` is wrapped in `RequireUserToken`, so `stok_` tokens (scope `rag:retrieve`) are rejected on every route.
 * **Internal JWT is minted but never verified:** the phantom middleware signs a JWT per request that no code consumes, and `auth.Service.ParseToken` with `JWT_SECRET` is dead code. Either verify the JWT downstream or stop minting it.
 * **No request throttling on auth or uploads:** there is no rate limiting or lockout on `/auth/login`, `/auth/register`, or `/auth/service/token`, and the upload route applies no `http.MaxBytesReader`, so the 50 MiB limit is checked after Gin has already parsed the multipart body.

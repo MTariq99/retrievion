@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -253,8 +254,15 @@ func (h *Handler) StreamChat(c *gin.Context) {
 		},
 	)
 	if err != nil {
+		message := err.Error()
+
+		if errs.HTTPStatus(err) >= http.StatusInternalServerError {
+			log.Printf("chat stream failed: %+v", err)
+			message = errs.ErrInternal.Error()
+		}
+
 		_ = writeEvent("error", gin.H{
-			"message": err.Error(),
+			"message": message,
 		})
 		return
 	}

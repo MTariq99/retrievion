@@ -152,10 +152,8 @@ func (p *Pipeline) fail(ctx context.Context, job models.Job, cause error) error 
 	bctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 	defer cancel()
 
-	if errors.Is(cause, errs.ErrPermanent) || job.Attempt >= consts.IngestionMaxAttempts {
-		span.SetAttributes(
-			otelattribute.String("ingestion.outcome", "failed"),
-		)
+	if isPermanentIngestionError(cause) || job.Attempt >= consts.IngestionMaxAttempts {
+		span.SetAttributes(otelattribute.String("ingestion.outcome", "failed"))
 
 		if markErr := p.repo.MarkJobFailed(bctx, job.JobID, job.Attempt, cause); markErr != nil {
 			span.RecordError(markErr)
@@ -190,4 +188,16 @@ func retryDelay(attempt int) time.Duration {
 		d = consts.IngestionRetryMaxDelay
 	}
 	return d + time.Duration(rand.Int63n(int64(d)/5))
+}
+
+func isPermanentIngestionError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return errors.Is(err, errs.ErrPermanent) ||
+		errors.Is(err, errs.ErrDocumentEmpty) ||
+		errors.Is(err, errs.ErrDocumentCorrupt) ||
+		errors.Is(err, errs.ErrUnsupportedFileType) ||
+		errors.Is(err, errs.ErrDocumentTooLarge)
 }

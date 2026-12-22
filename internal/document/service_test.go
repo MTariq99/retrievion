@@ -9,6 +9,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/mtariq99/retrievion/internal/consts"
 	"github.com/mtariq99/retrievion/internal/errs"
 	"github.com/mtariq99/retrievion/models"
 )
@@ -135,9 +136,9 @@ func (f *storageFake) GetURL(string) string {
 	return "https://example.invalid/document"
 }
 
-func (f *storageFake) PresignGetURL(context.Context, string, time.Duration) (string, error) {
+func (f *storageFake) PresignGetURL(_ context.Context, _ string, expiry time.Duration) (string, error) {
 	f.presignGetURLCalls++
-	return "", nil
+	return "https://example.invalid/signed-document", nil
 }
 
 type queueFake struct {
@@ -207,10 +208,14 @@ func TestAuthorizeTenant(t *testing.T) {
 		wantLookup int
 	}{
 		{
-			name:       "valid membership",
-			userID:     userID,
-			tenantID:   tenantID,
-			membership: &models.TenantMember{UserID: userID, TenantID: tenantID},
+			name:     "valid membership",
+			userID:   userID,
+			tenantID: tenantID,
+			membership: &models.TenantMember{
+				UserID:   userID,
+				TenantID: tenantID,
+				Role:     consts.RoleOwner,
+			},
 			wantLookup: 1,
 		},
 		{
@@ -272,8 +277,15 @@ func TestAuthorizeTenant(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			deps := newTestDocumentService(tt.membership, tt.lookupErr)
 
-			err := deps.service.authorizeTenantRole(context.Background(), tt.userID, tt.tenantID)
-
+			err := deps.service.authorizeTenantRole(
+				context.Background(),
+				tt.userID,
+				tt.tenantID,
+				consts.RoleOwner,
+				consts.RoleAdmin,
+				consts.RoleMember,
+				consts.RoleViewer,
+			)
 			if !errors.Is(err, tt.wantErr) {
 				t.Fatalf("authorizeTenant() error = %v, want error matching %v", err, tt.wantErr)
 			}
@@ -428,7 +440,11 @@ func TestDeleteDocumentPassesAuthorizedTenantAndDocumentIDs(t *testing.T) {
 	documentID := uuid.New()
 
 	deps := newTestDocumentService(
-		&models.TenantMember{UserID: userID, TenantID: tenantID},
+		&models.TenantMember{
+			UserID:   userID,
+			TenantID: tenantID,
+			Role:     consts.RoleOwner,
+		},
 		nil,
 	)
 
@@ -452,7 +468,11 @@ func TestListDocumentsAllowsAuthorizedTenantMember(t *testing.T) {
 	tenantID := uuid.New()
 
 	deps := newTestDocumentService(
-		&models.TenantMember{UserID: userID, TenantID: tenantID},
+		&models.TenantMember{
+			UserID:   userID,
+			TenantID: tenantID,
+			Role:     consts.RoleMember,
+		},
 		nil,
 	)
 
@@ -479,7 +499,11 @@ func TestGetDocumentAllowsAuthorizedTenantMember(t *testing.T) {
 	}
 
 	deps := newTestDocumentService(
-		&models.TenantMember{UserID: userID, TenantID: tenantID},
+		&models.TenantMember{
+			UserID:   userID,
+			TenantID: tenantID,
+			Role:     consts.RoleOwner,
+		},
 		nil,
 	)
 	deps.reader.document = expected
@@ -509,7 +533,11 @@ func TestListDocumentsPopulatesStorageURLs(t *testing.T) {
 	tenantID := uuid.New()
 
 	deps := newTestDocumentService(
-		&models.TenantMember{UserID: userID, TenantID: tenantID},
+		&models.TenantMember{
+			UserID:   userID,
+			TenantID: tenantID,
+			Role:     consts.RoleMember,
+		},
 		nil,
 	)
 
@@ -544,11 +572,11 @@ func TestListDocumentsPopulatesStorageURLs(t *testing.T) {
 	}
 
 	version := documents[0].Versions[0]
-	if version.StorageURL != "https://example.invalid/document" {
+	if version.StorageURL != "https://example.invalid/signed-document" {
 		t.Errorf(
 			"StorageURL = %q, want %q",
 			version.StorageURL,
-			"https://example.invalid/document",
+			"https://example.invalid/signed-document",
 		)
 	}
 

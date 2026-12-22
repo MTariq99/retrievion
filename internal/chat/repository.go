@@ -219,3 +219,121 @@ func (r *Repository) GetMessages(ctx context.Context, conversationID uuid.UUID, 
 
 	return messages, nil
 }
+
+func (r *Repository) CreateTurn(
+	ctx context.Context,
+	userID, tenantID, conversationID uuid.UUID,
+	userContent, assistantContent string,
+	sources []models.MessageSource,
+) (*models.Message, error) {
+	if userID == uuid.Nil || tenantID == uuid.Nil || conversationID == uuid.Nil {
+		return nil, fmt.Errorf("user, tenant, and conversation IDs are required")
+	}
+	if userContent == "" || assistantContent == "" {
+		return nil, fmt.Errorf("user and assistant messages are required")
+	}
+
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("begin chat turn transaction: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	const insertMessage = `
+        INSERT INTO messages (
+            id, conversation_id, role, content, created_at
+        )
+        SELECT $1, c.id, $4, $5, NOW()
+        FROM conversations c
+        WHERE c.id = $2
+          AND c.user_id = $3
+          AND c.tenant_id = $6
+        RETURNING id, conversation_id, role, content, token_count, created_at
+    `
+
+	insert := func(role consts.MessageRole, content string) (*models.Message, error) {
+		message := &models.Message{}
+
+		err := tx.QueryRowContext(
+			ctx,
+			insertMessage,
+			uuid.New(),
+			conversationID,
+			userID,
+			role,
+			content,
+			tenantID,
+		).Scan(
+			&message.ID,
+			&message.ConversationID,
+			&message.Role,
+			&message.Content,
+			&message.TokenCount,
+			&message.CreatedAt,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("insert %s message: %w", role, err)
+		}
+
+		return message, nil
+	}
+
+	if _, err := insert(consts.MessageRoleUser, userContent); err != nil {
+		return nil, err
+	}
+
+	assistantMessage, err := insert(consts.MessageRoleAssistant, assistantContent)
+	if err != nil {
+		return nil, err
+	}
+
+	const insertSource = `
+        INSERT INTO message_sources (
+            id, message_id, chunk_id, document_id, citation_index, created_at
+        )
+        SELECT $1, m.id, dc.id, d.id, $5, NOW()
+        FROM messages m
+        JOIN conversations c ON c.id = m.conversation_id
+        JOIN document_chunks dc ON dc.id = $3
+        JOIN documents d ON d.id = $4
+        WHERE m.id = $2
+          AND c.user_id = $6
+          AND c.tenant_id = $7
+          AND dc.tenant_id = c.tenant_id
+          AND d.tenant_id = c.tenant_id
+          AND dc.document_id = d.id
+    `
+
+	for _, source := range sources {
+		result, err := tx.ExecContext(
+			ctx,
+			insertSource,
+			uuid.New(),
+			assistantMessage.ID,
+			source.ChunkID,
+			source.DocumentID,
+			source.CitationIndex,
+			userID,
+			tenantID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("insert message source: %w", err)
+		}
+
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return nil, fmt.Errorf("check message source insertion: %w", err)
+		}
+		if affected != 1 {
+			return nil, fmt.Errorf("message source rejected: message, chunk, document, or tenant mismatch")
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("commit chat turn: %w", err)
+	}
+
+	return assistantMessage, nil
+}

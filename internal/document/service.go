@@ -9,6 +9,7 @@ import (
 	"io"
 	"mime/multipart"
 	"path/filepath"
+	"time"
 
 	"github.com/google/uuid"
 
@@ -48,9 +49,15 @@ type Service struct {
 	tx              txRunner
 	B2              objectstorage.Storage
 	queue           storage.Queue
+	signedURLExpiry string
 }
 
 func NewService(b2 objectstorage.Storage, repo *Repository, cfg *models.Config, usersRepo MembershipReader, q storage.Queue) *Service {
+	var signedURLExpiry string
+	if cfg != nil {
+		signedURLExpiry = cfg.Storage.B2SignedURLExpiry
+	}
+
 	return &Service{
 		documentMutator: repo,
 		documentReader:  repo,
@@ -58,6 +65,7 @@ func NewService(b2 objectstorage.Storage, repo *Repository, cfg *models.Config, 
 		B2:              b2,
 		queue:           q,
 		tx:              repo,
+		signedURLExpiry: signedURLExpiry,
 	}
 }
 
@@ -217,13 +225,10 @@ func (s *Service) ListDocuments(ctx context.Context, userID, tenantID uuid.UUID)
 			continue
 		}
 
-		for _, version := range document.Versions {
-			if version == nil || version.StorageKey == "" {
-				continue
-			}
-
-			version.StorageURL = s.B2.GetURL(version.StorageKey)
+		if err := s.populateStorageURLs(ctx, documents); err != nil {
+			return nil, err
 		}
+
 	}
 
 	return documents, nil
@@ -246,11 +251,8 @@ func (s *Service) GetDocument(ctx context.Context, userID, tenantID, documentID 
 		return nil, errs.ErrNotFound
 	}
 
-	for _, version := range document.Versions {
-		if version == nil || version.StorageKey == "" {
-			continue
-		}
-		version.StorageURL = s.B2.GetURL(version.StorageKey)
+	if err := s.populateStorageURLs(ctx, []*models.Document{document}); err != nil {
+		return nil, err
 	}
 
 	return document, nil
@@ -295,4 +297,40 @@ func (s *Service) authorizeTenantRole(ctx context.Context, userID, tenantID uuid
 	}
 
 	return errs.ErrForbidden
+}
+
+func (s *Service) populateStorageURLs(ctx context.Context, documents []*models.Document) error {
+	expiry := 10 * time.Minute
+
+	if s.signedURLExpiry != "" {
+		parsed, err := time.ParseDuration(s.signedURLExpiry)
+		if err != nil {
+			return fmt.Errorf("parse signed URL expiry: %w", err)
+		}
+		if parsed <= 0 {
+			return fmt.Errorf("signed URL expiry must be positive")
+		}
+		expiry = parsed
+	}
+
+	for _, document := range documents {
+		if document == nil {
+			continue
+		}
+
+		for _, version := range document.Versions {
+			if version == nil || version.StorageKey == "" {
+				continue
+			}
+
+			url, err := s.B2.PresignGetURL(ctx, version.StorageKey, expiry)
+			if err != nil {
+				return fmt.Errorf("presign document download URL: %w", err)
+			}
+
+			version.StorageURL = url
+		}
+	}
+
+	return nil
 }
